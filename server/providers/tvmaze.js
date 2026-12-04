@@ -6,7 +6,8 @@ async function details(id) {
   const runtime = show.averageRuntime || show.runtime;
   return {
     total: null,
-    epLength: Number.isFinite(runtime) && runtime > 0 ? runtime : null
+    epLength: Number.isFinite(runtime) && runtime > 0 ? runtime : null,
+    airingStatus: show.status || null
   };
 }
 

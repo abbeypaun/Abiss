@@ -55,7 +55,7 @@ async function search(query) {
       total: 0,
       epLength: 60,
       seriesStatus: 'finished',
-      image: g.cover?.image_id ? `https://images.igdb.com/igdb/image/upload/t_cover_big/${g.cover.image_id}.jpg` : '',
+      image: g.cover?.image_id ? `https://images.igdb.com/igdb/image/upload/t_1080p/${g.cover.image_id}.jpg` : '',
       tags: (g.genres || []).map(x => x.name).filter(Boolean),
       year,
       subtitle: [developers[0], platforms.slice(0, 3).join(', ')].filter(Boolean).join(' · '),

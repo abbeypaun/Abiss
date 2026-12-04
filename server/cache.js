@@ -2,18 +2,23 @@
 const store = new Map();
 
 function get(key) {
+  return getRecord(key)?.value;
+}
+
+function getRecord(key) {
   const hit = store.get(key);
   if (!hit) return undefined;
   if (Date.now() > hit.expires) {
     store.delete(key);
     return undefined;
   }
-  return hit.value;
+  return { value: hit.value, storedAt: hit.storedAt, expires: hit.expires };
 }
 
 function set(key, value, ttlMs) {
-  store.set(key, { value, expires: Date.now() + ttlMs });
+  const storedAt = Date.now();
+  store.set(key, { value, storedAt, expires: storedAt + ttlMs });
   return value;
 }
 
-module.exports = { get, set };
+module.exports = { get, getRecord, set };

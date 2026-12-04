@@ -2,11 +2,12 @@
 const config = require('./config');
 
 class ProviderError extends Error {
-  constructor(provider, message, status = 502, code = 'UPSTREAM_ERROR') {
+  constructor(provider, message, status = 502, code = 'UPSTREAM_ERROR', retryAfter = null) {
     super(message);
     this.provider = provider;
     this.status = status;
     this.code = code;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -17,7 +18,8 @@ async function request(provider, url, options = {}, timeoutMs = config.upstreamT
     const res = await fetch(url, { ...options, signal: controller.signal });
     if (!res.ok) {
       throw new ProviderError(provider, `${provider} responded with HTTP ${res.status}`,
-        res.status === 429 ? 429 : 502, res.status === 429 ? 'RATE_LIMITED' : 'UPSTREAM_HTTP_ERROR');
+        res.status === 429 ? 429 : 502, res.status === 429 ? 'RATE_LIMITED' : 'UPSTREAM_HTTP_ERROR',
+        res.headers.get('retry-after'));
     }
     return await res.json();
   } catch (err) {

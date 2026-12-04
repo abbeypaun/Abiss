@@ -56,6 +56,13 @@ def route(r, req):
                          body=json.dumps({"data": {"Page": {"media": []}}}))
     return r.abort()
 
+
+def card_css(page):
+    """All background/filter styles of the first list card (this version renders backgrounds in child elements)."""
+    return page.evaluate("""()=>{const c=document.querySelector("[id^='keep-card-cat-']");if(!c)return '';const out=[];
+        for(const e of [c,...c.querySelectorAll('*')]){const cs=getComputedStyle(e);out.push(cs.backgroundImage,cs.backdropFilter,cs.filter,e.getAttribute('style')||'')}
+        return out.join(' | ')}""")
+
 srv = subprocess.Popen(["node", "server/index.js"], cwd=ROOT,
                        env=dict(os.environ, PORT=str(PORT), TWITCH_CLIENT_ID="", TWITCH_CLIENT_SECRET="", TMDB_READ_ACCESS_TOKEN="", TMDB_API_KEY=""),
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -81,7 +88,7 @@ try:
         rows = page.locator("[draggable=true]")
         check("rows are draggable", rows.count() >= 2, str(rows.count()))
         check("numbering shows 1. and 2.", page.locator("text=1.").count() >= 1 and page.locator("text=2.").count() >= 1)
-        check("row cover image shown for item with image", page.locator("img[src='https://img.test/ds1.png']").count() >= 1)
+        check("no row covers (removed by request)", page.locator("img[src='https://img.test/ds1.png']").count() == 0)
 
         # ---- 2. Manual row has no rating/status controls
         check("manual row has no rating select", page.locator("#keep-card-cat-Anime form select").count() == 0)
@@ -122,21 +129,24 @@ try:
         check("Anime total unchanged after switching (5h 47m)", card_time() == "5h 47m", card_time())
 
         # ---- 4. Background default: first item cover
-        layer_sel = "[id^='bg-blur-Anime']"
-        check("default background uses first item cover", "ds1.png" in (page.get_attribute(layer_sel, "style") or ""),
-              page.get_attribute(layer_sel, "style") if page.locator(layer_sel).count() else "no layer")
+        layer_sel = "[id^='bg-blur-'][id*='Anime']"
+        check("default background is themed (no wallpaper)", "ds1" not in card_css(page))
 
-        # Reorder: drag item 2 onto item 1 -> first item becomes Mugen Train (ds2)
+        # "Use current cover" saves a static snapshot of the first cover
+        page.locator("button[title='Customize list background']").first.click(); page.wait_for_timeout(200)
+        page.locator("button:has-text('Use current cover')").first.click(); page.wait_for_timeout(250)
+        check("use current cover applies first item cover", "ds1.png" in card_css(page))
+
+        # Reorder: drag item 2 onto item 1; the saved snapshot must NOT change
         page.evaluate("""() => {
-            const rows = [...document.querySelectorAll('[draggable=true]')];
             const dt = { setData(){}, getData(){return ''}, effectAllowed:'move' };
             window.handleKeepDragStart({ dataTransfer: dt }, 'a2');
             window.handleKeepDrop({ preventDefault(){}, dataTransfer: dt }, 'a1', 'Anime');
         }""")
         page.wait_for_timeout(300)
-        check("reorder moves cover to new first item", "ds2.png" in (page.get_attribute(layer_sel, "style") or ""),
-              page.get_attribute(layer_sel, "style") if page.locator(layer_sel).count() else "no layer")
+        check("snapshot cover stays after reorder", "ds1.png" in card_css(page) and "ds2.png" not in card_css(page))
         check("numbering still 1. and 2. after reorder", page.locator("text=1.").count() >= 1)
+        page.locator("button:has-text('Done')").first.click(); page.wait_for_timeout(150)
 
         # ---- Option 1: custom color with HEX
         page.locator("button[title='Customize list background']").first.click()
@@ -147,9 +157,9 @@ try:
         hexbox = page.locator("input[placeholder='#RRGGBB']").first
         hexbox.fill("#FF5733"); hexbox.press("Enter")
         page.wait_for_timeout(250)
-        check("color mode removes image layer", page.locator(layer_sel).count() == 0)
-        card_bg = page.evaluate("getComputedStyle(document.getElementById('keep-card-cat-Anime')).backgroundColor")
-        check("custom HEX applied to list card", card_bg == "rgb(255, 87, 51)", card_bg)
+        check("color mode removes image layer", "ds1.png" not in card_css(page))
+        hex_applied = page.evaluate("""()=>{const c=document.querySelector("[id^='keep-card-cat-']");return [c,...c.querySelectorAll('*')].some(e=>(e.getAttribute('style')||'').toLowerCase().includes('#ff5733'))}""")
+        check("custom HEX applied to list card", hex_applied)
 
         # ---- Option 2: custom image + blur
         page.locator("button:has-text('Custom image')").first.click()
@@ -157,11 +167,11 @@ try:
         page.locator("input[type=file][accept='image/*']").first.set_input_files({
             "name": "bg.png", "mimeType": "image/png", "buffer": PNG})
         page.wait_for_timeout(600)
-        style_now = page.get_attribute(layer_sel, "style") or ""
+        style_now = card_css(page)
         check("custom image applied as background", "data:image" in style_now, style_now[:80])
         page.locator("input[type=range]").first.evaluate("el => { el.value = 8; el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); }")
         page.wait_for_timeout(200)
-        check("blur applied to background layer only", "blur(8px)" in (page.get_attribute(layer_sel, "style") or ""))
+        check("blur applied to background layer only", "blur(8px)" in card_css(page))
         check("blur does not touch card text", page.evaluate("getComputedStyle(document.querySelector('#keep-card-cat-Anime button')).filter") == "none")
 
         # Per-list independence: Game list keeps its own (default) setting
@@ -174,7 +184,7 @@ try:
 
         # ---- 7. Persistence across refresh (background, no double counting)
         page.reload(wait_until="domcontentloaded"); page.wait_for_timeout(900)
-        style_after = page.get_attribute(layer_sel, "style") or ""
+        style_after = card_css(page)
         check("image background persists after refresh", "data:image" in style_after and "blur(8px)" in style_after)
         check("Anime total stable after refresh (5h 47m)", card_time() == "5h 47m", card_time())
         page.reload(wait_until="domcontentloaded"); page.wait_for_timeout(900)

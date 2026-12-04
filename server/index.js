@@ -20,15 +20,27 @@ const metadata = require('./providers/metadata');
 
 const ROOT = path.resolve(__dirname, '..');
 const APP_FILE = path.join(ROOT, 'abiss.html');
+const STATUS_AUTOMATION_FILE = path.join(ROOT, 'status-automation.mjs');
+const RECOVERY_BACKUP_FILE = path.join(ROOT, 'recovery-backup.mjs');
+const FRANCHISE_MODEL_FILE = path.join(ROOT, 'franchise-model.mjs');
+const FRANCHISE_COMMIT_FILE = path.join(ROOT, 'franchise-commit.mjs');
+const LEGACY_IMPORT_FILE = path.join(ROOT, 'legacy-import.mjs');
 const animeInflight = new Map();
+const anilistRelationshipInflight = new Map();
+const anilistRelationshipTtlMs = 30 * 1000;
+const franchiseResolverModule = import('../franchise-resolver.mjs');
 const ANIME_SEARCH_TTL_MS = 5 * 60 * 1000;
 
 function logSearchMetric(details) {
   if (config.searchDiagnostics) console.info('[search-metrics]', JSON.stringify(details));
 }
 
-function cachedAnimeSearch(query) {
-  const key = `anime:anilist:${query.trim().toLowerCase()}`;
+function cachedAnimeSearch(query, searchType = 'ANIME') {
+  const search = searchType === 'ANIME' ? { type: 'ANIME' }
+    : searchType === 'MANGA' ? { type: 'MANGA', excludeNovel: true }
+      : searchType === 'NOVEL' ? { type: 'MANGA', format: 'NOVEL' } : null;
+  if (!search) throw new ProviderError('AniList', 'Unsupported AniList search type.', 400, 'BAD_QUERY');
+  const key = `anime:anilist:${search.type}:${search.format || (search.excludeNovel ? 'not-novel' : 'all')}:${query.trim().toLowerCase()}`;
   const cached = cache.get(key);
   if (cached) {
     logSearchMetric({ provider: 'AniList', cache: 'hit' });
@@ -41,7 +53,7 @@ function cachedAnimeSearch(query) {
 
   logSearchMetric({ provider: 'AniList', cache: 'miss' });
   const startedAt = Date.now();
-  const request = anilist.search(query).then(results => {
+  const request = anilist.search(query, search).then(results => {
     logSearchMetric({ provider: 'AniList', durationMs: Date.now() - startedAt, resultCount: results.length });
     if (results.length) cache.set(key, results, ANIME_SEARCH_TTL_MS);
     return results;
@@ -83,16 +95,68 @@ function send(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-function sendError(res, status, code, message, provider = null) {
-  send(res, status, { ok: false, error: { code, message, provider } });
+function sendError(res, status, code, message, provider = null, headers = {}) {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    ...headers
+  });
+  res.end(JSON.stringify({ ok: false, error: { code, message, provider } }));
 }
 
-async function runAnimeSearch(query) {
+function cachedAniListRelationships(providerType, providerId) {
+  const key = `relationships:anilist:${providerType}:${providerId}`;
+  const withObservation = (record, requestSource) => ({
+    ...record.value,
+    requestSource,
+    observation: {
+      provider: 'anilist', providerType, providerId: String(providerId),
+      observedAt: new Date(record.storedAt).toISOString(), expiresAt: new Date(record.expires).toISOString()
+    }
+  });
+  const cached = cache.getRecord(key);
+  if (cached) return Promise.resolve(withObservation(cached, 'cache'));
+  if (anilistRelationshipInflight.has(key)) return anilistRelationshipInflight.get(key).then(value => ({ ...value, requestSource: 'inflight' }));
+  const request = anilist.getRelationships(providerType, providerId)
+    .then(result => {
+      cache.set(key, result, anilistRelationshipTtlMs);
+      return withObservation(cache.getRecord(key), 'upstream');
+    })
+    .finally(() => anilistRelationshipInflight.delete(key));
+  anilistRelationshipInflight.set(key, request);
+  return request;
+}
+
+async function runAniListRelationshipGraph(providerType, providerId, { directOnly = false, pathTargets = [] } = {}) {
+  if (!['ANIME', 'MANGA'].includes(providerType)) throw new ProviderError('AniList', 'Unsupported AniList media type.', 400, 'BAD_QUERY');
+  const id = String(providerId || '');
+  if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) {
+    throw new ProviderError('AniList', 'A valid AniList item ID is required.', 400, 'BAD_QUERY');
+  }
+  const { resolveRelationshipGraph } = await franchiseResolverModule;
+  const root = { provider: 'anilist', providerType, providerId: id };
+  const pathOnly = Array.isArray(pathTargets) && pathTargets.length > 0;
+  return resolveRelationshipGraph(root, cachedAniListRelationships, {
+    maxDepth: directOnly ? 1 : 4,
+    maxNodes: 25,
+    maxRequests: directOnly ? 1 : 8,
+    concurrency: directOnly ? 1 : 2,
+    timeoutMs: directOnly ? 5000 : 12000,
+    directOnly,
+    pathOnly,
+    pathTargets
+  });
+}
+
+async function runAnimeSearch(query, searchType = 'ANIME') {
   const startedAt = Date.now();
-  const primary = await cachedAnimeSearch(query);
+  const primary = await cachedAnimeSearch(query, searchType);
   const results = primary.results.map(result => ({
     ...result,
-    episodeCountNote: result.format === 'OVA' || result.format === 'ONA'
+    episodeCountNote: result.providerType !== 'ANIME' ? '' : result.format === 'OVA' || result.format === 'ONA'
       ? 'This result may represent a special or alternate format; regular series episodes may be listed separately.'
       : 'Regular main-series count when available; specials may be listed separately.',
     providerMetadata: [metadata.providerMetadata(result)],
@@ -169,7 +233,7 @@ async function measureProvider(provider, run) {
   }
 }
 
-async function runChain(category, query) {
+async function runChain(category, query, searchType = 'ANIME') {
   const cacheKey = `search:${category}:${query.toLowerCase()}`;
   const cached = cache.get(cacheKey);
   if (cached) {
@@ -178,7 +242,7 @@ async function runChain(category, query) {
   }
 
   if (category === 'anime') {
-    return runAnimeSearch(query);
+    return runAnimeSearch(query, searchType);
   }
   if (category === 'tv') {
     return runTvSearch(cacheKey, query);
@@ -235,7 +299,17 @@ function handleSearch(category) {
     }
     const startedAt = Date.now();
     try {
-      const payload = await runChain(category, query);
+      let searchType = 'ANIME';
+      if (category === 'anime') {
+        const type = (url.searchParams.get('type') || 'ANIME').toUpperCase();
+        const format = (url.searchParams.get('format') || '').toUpperCase();
+        const excludeNovel = url.searchParams.get('excludeNovel') === 'true';
+        if (type === 'ANIME' && !format && !excludeNovel) searchType = 'ANIME';
+        else if (type === 'MANGA' && format === 'NOVEL' && !excludeNovel) searchType = 'NOVEL';
+        else if (type === 'MANGA' && !format && excludeNovel) searchType = 'MANGA';
+        else throw new ProviderError('AniList', 'Unsupported AniList search type.', 400, 'BAD_QUERY');
+      }
+      const payload = await runChain(category, query, searchType);
       logSearchMetric({ provider: `${category}-search`, durationMs: Date.now() - startedAt, cache: payload.cached ? 'hit' : 'miss' });
       return send(res, 200, payload);
     } catch (err) {
@@ -284,6 +358,38 @@ async function handleDetails(req, res, url) {
   }
 }
 
+async function handleAniListRelationships(req, res, url) {
+  const providerType = (url.searchParams.get('type') || '').toUpperCase();
+  const id = url.searchParams.get('id') || '';
+  const scope = url.searchParams.get('scope') || 'franchise';
+  const targetIds = (url.searchParams.get('targets') || '').split(',').filter(Boolean);
+  try {
+    if (!['direct', 'paths', 'franchise'].includes(scope)) throw new ProviderError('AniList', 'Unsupported relationship resolution scope.', 400, 'BAD_QUERY');
+    if (scope === 'paths' && (!targetIds.length || targetIds.length > 512 || targetIds.some(target => !/^[1-9]\d*$/.test(target)))) {
+      throw new ProviderError('AniList', 'Relationship path lookup needs 1–512 valid saved AniList IDs.', 400, 'BAD_QUERY');
+    }
+    const graph = await runAniListRelationshipGraph(providerType, id, {
+      directOnly: scope === 'direct',
+      pathTargets: scope === 'paths' ? [...new Set(targetIds)].map(providerId => ({ provider: 'anilist', providerType, providerId })) : []
+    });
+    if (res.destroyed) return;
+    const rateLimit = graph.issues.find(issue => issue.code === 'rate-limited');
+    if (rateLimit) {
+      return sendError(res, 429, 'RATE_LIMITED', 'AniList rate limit reached. Please try again later.', 'AniList',
+        rateLimit.retryAfter ? { 'Retry-After': rateLimit.retryAfter } : {});
+    }
+    return send(res, 200, { ok: true, provider: 'AniList', graph });
+  } catch (err) {
+    if (res.destroyed) return;
+    const status = err.status || 502;
+    const message = status < 500 || status === 503
+      ? err.message
+      : `${err.message} Please try again in a moment.`;
+    return sendError(res, status, err.code || 'UPSTREAM_ERROR', message, err.provider || 'AniList',
+      err.retryAfter ? { 'Retry-After': err.retryAfter } : {});
+  }
+}
+
 const routes = {
   '/api/anime/search': handleSearch('anime'),
   '/api/tv/search': handleSearch('tv'),
@@ -314,6 +420,54 @@ function serveApp(res) {
   });
 }
 
+function serveStatusAutomation(res) {
+  fs.readFile(STATUS_AUTOMATION_FILE, (err, data) => {
+    if (err) return sendError(res, 500, 'ASSET_MISSING', 'Status automation module was not found.');
+    res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
+    res.end(data);
+  });
+}
+
+function serveRecoveryBackup(res) {
+  fs.readFile(RECOVERY_BACKUP_FILE, (err, data) => {
+    if (err) return sendError(res, 500, 'ASSET_MISSING', 'Recovery backup module was not found.');
+    res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
+    res.end(data);
+  });
+}
+
+function serveFranchiseModel(res) {
+  fs.readFile(FRANCHISE_MODEL_FILE, (err, data) => {
+    if (err) return sendError(res, 500, 'ASSET_MISSING', 'Franchise model module was not found.');
+    res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
+    res.end(data);
+  });
+}
+
+function serveFranchiseResolver(res) {
+  fs.readFile(path.join(ROOT, 'franchise-resolver.mjs'), (err, data) => {
+    if (err) return sendError(res, 500, 'ASSET_MISSING', 'Franchise resolver module was not found.');
+    res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
+    res.end(data);
+  });
+}
+
+function serveFranchiseCommit(res) {
+  fs.readFile(FRANCHISE_COMMIT_FILE, (err, data) => {
+    if (err) return sendError(res, 500, 'ASSET_MISSING', 'Franchise operation module was not found.');
+    res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
+    res.end(data);
+  });
+}
+
+function serveLegacyImport(res) {
+  fs.readFile(LEGACY_IMPORT_FILE, (err, data) => {
+    if (err) return sendError(res, 500, 'ASSET_MISSING', 'Legacy import module was not found.');
+    res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
+    res.end(data);
+  });
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
 
@@ -323,6 +477,13 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/api/health') return health(res);
   if (routes[url.pathname]) return routes[url.pathname](req, res, url);
   if (url.pathname === '/api/details') return handleDetails(req, res, url);
+  if (url.pathname === '/api/anime/relationships') return handleAniListRelationships(req, res, url);
+  if (url.pathname === '/status-automation.mjs') return serveStatusAutomation(res);
+  if (url.pathname === '/recovery-backup.mjs') return serveRecoveryBackup(res);
+  if (url.pathname === '/franchise-model.mjs') return serveFranchiseModel(res);
+  if (url.pathname === '/franchise-resolver.mjs') return serveFranchiseResolver(res);
+  if (url.pathname === '/franchise-commit.mjs') return serveFranchiseCommit(res);
+  if (url.pathname === '/legacy-import.mjs') return serveLegacyImport(res);
   if (url.pathname.startsWith('/api/')) return sendError(res, 404, 'NOT_FOUND', 'Unknown API endpoint.');
   if (url.pathname === '/' || url.pathname === '/abiss.html') return serveApp(res);
 
@@ -336,4 +497,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { server, runChain, runAnimeSearch, runDetails, CHAINS };
+module.exports = { server, runChain, runAnimeSearch, runDetails, runAniListRelationshipGraph, CHAINS };

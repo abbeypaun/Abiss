@@ -8,7 +8,7 @@ function stubFetch(handler) {
   global.fetch = async (url, opts = {}) => {
     const out = await handler(String(url), opts);
     if (out instanceof Error) throw out;
-    return new Response(JSON.stringify(out.body), { status: out.status || 200, headers: { 'Content-Type': 'application/json' } });
+    return new Response(JSON.stringify(out.body), { status: out.status || 200, headers: { 'Content-Type': 'application/json', ...(out.headers || {}) } });
   };
 }
 function freshModules(env) {
@@ -50,7 +50,7 @@ test('IGDB fetches a Twitch token, queries games with Apicalypse, maps fields', 
   const r = payload.results[0];
   assert.equal(r.title, 'Elden Ring');
   assert.equal(r.year, 2022);
-  assert.equal(r.image, 'https://images.igdb.com/igdb/image/upload/t_cover_big/co4jni.jpg');
+  assert.equal(r.image, 'https://images.igdb.com/igdb/image/upload/t_1080p/co4jni.jpg');
   assert.equal(r.epLength, 60);
   assert.deepEqual(r.platforms, ['PC', 'PS5']);
   assert.deepEqual(r.developers, ['FromSoftware']);
@@ -89,7 +89,7 @@ test('TMDB uses bearer token, maps TV results and genre names', async () => {
   assert.equal(payload.provider, 'TMDB');
   assert.equal(payload.results[0].year, '2008');
   assert.deepEqual(payload.results[0].tags, ['Drama']);
-  assert.equal(payload.results[0].image, 'https://image.tmdb.org/t/p/w500/p.jpg');
+  assert.equal(payload.results[0].image, 'https://image.tmdb.org/t/p/original/p.jpg');
   const searchCall = seen.find(s => s.url.includes('/search/tv'));
   assert.equal(searchCall.opts.headers.Authorization, 'Bearer readtok');
   assert.ok(!searchCall.url.includes('api_key'));
@@ -103,14 +103,32 @@ test('TV details use last aired episode runtime when no standard runtime is retu
     last_episode_to_air: { runtime: 47 }
   } }));
   const details = await m.index.runDetails('tv', 'TMDB', '123');
-  assert.deepEqual(details, { total: 26, epLength: 47 });
+  assert.deepEqual(details, {
+    total: 26,
+    epLength: 47,
+    airingStatus: null,
+    hasUpcomingContinuation: false
+  });
 });
 
 test('TVMaze details return show runtime for a selected show', async () => {
   const m = freshModules({ TMDB_READ_ACCESS_TOKEN: '', TMDB_API_KEY: '' });
-  stubFetch(() => ({ body: { id: 5, averageRuntime: 43, runtime: 45 } }));
+  stubFetch(() => ({ body: { id: 5, averageRuntime: 43, runtime: 45, status: 'Running' } }));
   const details = await m.index.runDetails('tv', 'TVMaze', '5');
-  assert.deepEqual(details, { total: null, epLength: 43 });
+  assert.deepEqual(details, { total: null, epLength: 43, airingStatus: 'Running' });
+});
+
+test('TMDB upcoming episodes override ended status in details', async () => {
+  const m = freshModules({ TMDB_READ_ACCESS_TOKEN: 'readtok', TMDB_API_KEY: '' });
+  stubFetch(() => ({ body: {
+    status: 'Ended',
+    in_production: false,
+    next_episode_to_air: { id: 10 },
+    number_of_episodes: 26
+  } }));
+  const details = await m.index.runDetails('tv', 'TMDB', '123');
+  assert.equal(details.airingStatus, 'Returning Series');
+  assert.equal(details.hasUpcomingContinuation, true);
 });
 
 test('IGDB details convert normal completion time in seconds to total hours', async () => {
@@ -156,7 +174,8 @@ test('Anime search uses only AniList and caches its successful results', async (
     calls.push(url);
     return { body: { data: { Page: { media: [
       { id: 1, idMal: 11, title: { romaji: 'Fast Anime', english: 'Fast Anime', native: '速い' },
-        episodes: 12, duration: 24, status: 'FINISHED', format: 'TV', genres: [], studios: { nodes: [] } }
+        episodes: 12, duration: 24, status: 'FINISHED', format: 'TV', genres: [], studios: { nodes: [] },
+        relations: { edges: [{ relationType: 'SEQUEL', node: { type: 'ANIME', status: 'NOT_YET_RELEASED' } }] } }
     ] } } } };
   });
   const payload = await m.index.runChain('anime', 'fast anime');
@@ -166,9 +185,269 @@ test('Anime search uses only AniList and caches its successful results', async (
   assert.equal(payload.results[0].epLength, 24);
   assert.equal(payload.results[0].provider, 'AniList');
   assert.equal(payload.results[0].providerMetadata[0].provider, 'AniList');
+  assert.equal(payload.results[0].providerType, 'ANIME');
+  assert.deepEqual(payload.results[0].mediaType, { id: 'anime', label: 'Anime' });
+  assert.deepEqual(payload.results[0].progressUnit, { id: 'episodes', label: 'ep' });
+  assert.equal(payload.results[0].releaseStatus, 'FINISHED');
+  assert.equal(payload.results[0].providerMetadata[0].providerType, 'ANIME');
+  assert.deepEqual(payload.results[0].providerIds, { anilist: '1', mal: '11' });
+  assert.equal(payload.results[0].airingStatus, 'RELEASING');
+  assert.equal(payload.results[0].hasUpcomingContinuation, true);
   assert.equal(cachedPayload.cached, true);
   assert.equal(calls.length, 1);
   assert.ok(calls[0].includes('graphql.anilist.co'));
+});
+
+test('AniList search separates Anime, Manga, and Light Novel queries and caches by type', async () => {
+  const m = freshModules({ SEARCH_DIAGNOSTICS: 'false' });
+  const requestBodies = [];
+  stubFetch((_url, options) => {
+    const body = JSON.parse(options.body);
+    requestBodies.push(body);
+    const isAnime = body.variables.type === 'ANIME';
+    const isNovel = body.variables.format === 'NOVEL';
+    const records = [{
+      id: requestBodies.length, idMal: null, type: body.variables.type,
+      format: isAnime ? 'TV' : isNovel ? 'NOVEL' : 'MANGA',
+      title: { romaji: isNovel ? 'Light Novel' : isAnime ? 'Anime' : 'Manga', english: null, native: null },
+      episodes: isAnime ? 12 : null, chapters: isNovel ? 240 : null, volumes: isAnime ? null : 8,
+      duration: null, status: 'FINISHED', seasonYear: 2020, genres: [], studios: { nodes: [] }
+    }];
+    if (body.variables.type === 'MANGA' && !isNovel) records.push({
+      id: requestBodies.length + 100, idMal: null, type: 'MANGA', format: 'MANGA',
+      title: { romaji: 'Unknown count', english: null, native: null }, chapters: null, volumes: null,
+      duration: null, status: 'FINISHED', genres: [], studios: { nodes: [] }
+    });
+    return { body: { data: { Page: { media: records } } } };
+  });
+  const anime = await m.index.runChain('anime', 'same title', 'ANIME');
+  const manga = await m.index.runChain('anime', 'same title', 'MANGA');
+  const novel = await m.index.runChain('anime', 'same title', 'NOVEL');
+  const cachedManga = await m.index.runChain('anime', 'same title', 'MANGA');
+  assert.equal(requestBodies.length, 3);
+  assert.deepEqual(requestBodies.map(body => body.variables), [
+    { search: 'same title', type: 'ANIME' },
+    { search: 'same title', type: 'MANGA', formatNot: 'NOVEL' },
+    { search: 'same title', type: 'MANGA', format: 'NOVEL' }
+  ]);
+  assert.doesNotMatch(requestBodies[0].query, /format(?:_not)?:/);
+  assert.match(requestBodies[1].query, /format_not:\s*\$formatNot/);
+  assert.doesNotMatch(requestBodies[1].query, /format:\s*\$format[, )]/);
+  assert.match(requestBodies[2].query, /format:\s*\$format/);
+  assert.doesNotMatch(requestBodies[2].query, /format_not:/);
+  assert.ok(requestBodies.every(body => /\bid\s+idMal\s+type\s+siteUrl\b/.test(body.query)), 'AniList search must select the actual media type');
+  assert.deepEqual(anime.results[0].progressUnit, { id: 'episodes', label: 'ep' });
+  assert.equal(anime.results[0].total, 12);
+  assert.deepEqual(manga.results[0].mediaType, { id: 'manga', label: 'Manga' });
+  assert.deepEqual(manga.results[0].progressUnit, { id: 'volumes', label: 'vol' });
+  assert.equal(manga.results[0].total, 8);
+  assert.equal(manga.results[0].volumeCount, 8);
+  assert.equal(manga.results[1].total, null);
+  assert.deepEqual(manga.results[1].progressUnit, { id: 'unspecified', label: '' });
+  assert.deepEqual(novel.results[0].mediaType, { id: 'light-novel', label: 'Light Novel' });
+  assert.deepEqual(novel.results[0].progressUnit, { id: 'chapters', label: 'ch' });
+  assert.equal(novel.results[0].total, 240);
+  assert.equal(cachedManga.cached, true);
+});
+
+test('AniList rejects unsupported search types', async () => {
+  const m = freshModules({});
+  await assert.rejects(m.index.runChain('anime', 'invalid type', 'BOOK'), /Unsupported AniList search type/);
+});
+
+test('AniList search route accepts only the configured manga and novel filters', async () => {
+  const m = freshModules({});
+  const bodies = [];
+  stubFetch((_url, options) => {
+    bodies.push(JSON.parse(options.body));
+    return { body: { data: { Page: { media: [] } } } };
+  });
+  const server = m.index.server;
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+  try {
+    const root = `http://127.0.0.1:${server.address().port}/api/anime/search`;
+    assert.equal((await realFetch(`${root}?q=series&type=MANGA&excludeNovel=true`)).status, 200);
+    assert.equal((await realFetch(`${root}?q=series&type=MANGA&format=NOVEL`)).status, 200);
+    assert.deepEqual(bodies.map(body => body.variables), [
+      { search: 'series', type: 'MANGA', formatNot: 'NOVEL' },
+      { search: 'series', type: 'MANGA', format: 'NOVEL' }
+    ]);
+    assert.equal((await realFetch(`${root}?q=series&type=ANIME&format=NOVEL`)).status, 400);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
+test('AniList relationship adapter preserves IDs, endpoint metadata, edge direction and provenance', async () => {
+  const m = freshModules({});
+  let requestBody;
+  stubFetch((_url, opts) => {
+    requestBody = JSON.parse(opts.body);
+    return { body: { data: { Media: {
+      id: 101, idMal: 11, type: 'ANIME', format: 'TV', status: 'FINISHED',
+      relations: { edges: [{ relationType: 'SEQUEL', node: { id: 202, idMal: 22, type: 'ANIME', format: 'MOVIE', status: 'NOT_YET_RELEASED' } }] }
+    } } } };
+  });
+  const result = await m.anilist.getRelationships('ANIME', '101');
+  assert.match(requestBody.query, /relationType\(version: 3\)/);
+  assert.equal(requestBody.variables.id, 101);
+  assert.deepEqual(result.node, {
+    provider: 'anilist', providerId: '101', malId: '11', providerType: 'ANIME',
+    mediaType: { id: 'anime', label: 'Anime' }, format: 'TV', releaseStatus: 'FINISHED'
+  });
+  assert.equal(result.edges[0].source.providerId, '101');
+  assert.equal(result.edges[0].target.providerId, '202');
+  assert.equal(result.edges[0].rawRelationType, 'SEQUEL');
+  assert.equal(result.edges[0].direction, 'target-follows-source');
+  assert.equal(result.edges[0].targetNode.format, 'MOVIE');
+  assert.equal(result.edges[0].targetNode.releaseStatus, 'NOT_YET_RELEASED');
+  assert.deepEqual(result.edges[0].provenance, { provider: 'anilist', sourceId: '101', targetId: '202' });
+});
+
+test('AniList Light Novel identity uses provider type and format, not a category label', async () => {
+  const anilist = require('./server/providers/anilist');
+  const { mediaType, providerType, format } = anilist.normalizeNode({ id: 3, type: 'MANGA', format: 'NOVEL' });
+  assert.equal(providerType, 'MANGA');
+  assert.equal(format, 'NOVEL');
+  assert.deepEqual(mediaType, { id: 'light-novel', label: 'Light Novel' });
+});
+
+test('AniList GraphQL errors in HTTP 200 responses are rejected', async () => {
+  const m = freshModules({});
+  stubFetch(() => ({ body: { errors: [{ message: 'denied' }] } }));
+  await assert.rejects(m.anilist.getRelationships('ANIME', '1'), error => error.code === 'UPSTREAM_GRAPHQL_ERROR');
+});
+
+test('relationship route validates provider identity and returns cached bounded graphs', async () => {
+  const m = freshModules({ SEARCH_DIAGNOSTICS: 'false' });
+  const calls = [];
+  stubFetch(async (_url, opts) => {
+    const id = String(JSON.parse(opts.body).variables.id);
+    calls.push(id);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const source = id === '101'
+      ? { id: 101, type: 'ANIME', format: 'TV', status: 'FINISHED', relations: { edges: [{ relationType: 'SEQUEL', node: { id: 202, type: 'ANIME', format: 'TV', status: 'FINISHED' } }] } }
+      : { id: 202, type: 'ANIME', format: 'TV', status: 'FINISHED', relations: { edges: [] } };
+    return { body: { data: { Media: source } } };
+  });
+  const [first, parallel] = await Promise.all([
+    m.index.runAniListRelationshipGraph('ANIME', '101'),
+    m.index.runAniListRelationshipGraph('ANIME', '101')
+  ]);
+  assert.equal(first.complete, true);
+  assert.equal(first.nodes.length, 2);
+  assert.deepEqual([...calls].sort(), ['101', '202']);
+  assert.equal(parallel.complete, true);
+  assert.ok(first.observations['anilist:ANIME:101'].observedAt);
+  assert.ok(first.observations['anilist:ANIME:101'].expiresAt);
+  const cached = await m.index.runAniListRelationshipGraph('ANIME', '101');
+  assert.equal(cached.observations['anilist:ANIME:101'].observedAt, first.observations['anilist:ANIME:101'].observedAt);
+  assert.deepEqual([...calls].sort(), ['101', '202']);
+  await assert.rejects(m.index.runAniListRelationshipGraph('TV', '101'), error => error.code === 'BAD_QUERY');
+  await assert.rejects(m.index.runAniListRelationshipGraph('ANIME', '0'), error => error.code === 'BAD_QUERY');
+});
+
+test('relationship API exposes server module and rate-limit Retry-After without retrying', async () => {
+  const m = freshModules({});
+  let calls = 0;
+  stubFetch(() => { calls++; return { status: 429, headers: { 'Retry-After': '35' }, body: { message: 'slow down' } }; });
+  const server = m.index.server;
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const moduleResponse = await realFetch(`${base}/franchise-resolver.mjs`);
+    assert.equal(moduleResponse.status, 200);
+    assert.match(moduleResponse.headers.get('content-type'), /javascript/);
+    assert.match(await moduleResponse.text(), /matchRelationshipCandidates/);
+    const response = await realFetch(`${base}/api/anime/relationships?type=ANIME&id=9`);
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get('retry-after'), '35');
+    assert.equal((await response.json()).error.code, 'RATE_LIMITED');
+    assert.equal(calls, 1, '429 is surfaced without automatic retries');
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('targeted relationship path API rejects missing or excessive saved-ID targets before provider calls', async () => {
+  const m = freshModules({});
+  let calls = 0;
+  stubFetch(() => { calls++; return { body: {} }; });
+  const server = m.index.server;
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+  try {
+    const base = `http://127.0.0.1:${server.address().port}/api/anime/relationships?type=ANIME&id=9&scope=paths`;
+    const missing = await realFetch(base);
+    assert.equal(missing.status, 400);
+    assert.equal((await missing.json()).error.code, 'BAD_QUERY');
+    const excessive = await realFetch(`${base}&targets=${Array.from({ length: 513 }, (_, i) => i + 1).join(',')}`);
+    assert.equal(excessive.status, 400);
+    assert.equal((await excessive.json()).error.code, 'BAD_QUERY');
+    assert.equal(calls, 0, 'invalid target lists must not cause AniList calls');
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('progress automation follows progress and restores the prior status at zero', async () => {
+  const status = await import('./status-automation.mjs');
+  const item = { current: 0, total: 12, status: 'Reading', seriesStatus: 'not_finished' };
+
+  item.current = 4;
+  status.applyProgressStatus(item);
+  assert.equal(item.status, 'In Progress');
+  assert.equal(item.seriesStatus, 'not_finished');
+
+  item.current = 12;
+  status.applyProgressStatus(item);
+  assert.equal(item.status, 'Completed');
+  assert.equal(item.seriesStatus, 'finished');
+
+  item.current = 0;
+  status.applyProgressStatus(item);
+  assert.equal(item.status, 'Reading');
+  assert.equal(item.seriesStatus, 'not_finished');
+});
+
+test('unknown totals stay in progress, while sticky overrides require explicit reset', async () => {
+  const status = await import('./status-automation.mjs');
+  const item = {
+    current: 0,
+    total: 0,
+    status: 'Dropped',
+    seriesStatus: 'not_finished',
+    statusAutomation: { overrides: { status: true, seriesStatus: true, airingStatus: true } }
+  };
+  item.current = 1;
+  status.applyProgressStatus(item);
+  assert.equal(item.status, 'Dropped');
+  assert.equal(item.seriesStatus, 'not_finished');
+
+  status.clearStatusOverrides(item);
+  assert.equal(item.status, 'In Progress');
+  assert.equal(item.seriesStatus, 'not_finished');
+
+  item.current = 0;
+  status.applyProgressStatus(item);
+  assert.equal(item.status, 'Dropped');
+});
+
+test('airing automation maps known states and preserves saved values when metadata is missing', async () => {
+  const status = await import('./status-automation.mjs');
+  assert.equal(status.normalizeAiringStatus('FINISHED'), 'over');
+  assert.equal(status.normalizeAiringStatus('NOT_YET_RELEASED'), 'ongoing');
+  assert.equal(status.normalizeAiringStatus(''), null);
+  assert.equal(status.normalizeAiringStatus('FINISHED', true), 'ongoing');
+
+  const item = { airingStatus: 'over' };
+  assert.equal(status.applyAiringMetadata(item, null), null);
+  assert.equal(item.airingStatus, 'over');
+  status.applyAiringMetadata(item, 'RELEASING');
+  assert.equal(item.airingStatus, 'ongoing');
+
+  status.normalizeStatusAutomation(item).overrides.airingStatus = true;
+  status.applyAiringMetadata(item, 'FINISHED');
+  assert.equal(item.airingStatus, 'ongoing');
+  status.clearStatusOverrides(item);
+  assert.equal(item.airingStatus, 'over');
 });
 
 test('AniList unknown episode count and runtime remain unknown', async () => {
@@ -192,7 +471,7 @@ test('AniList maps a Demon Slayer search into separate entries (no auto-pick)', 
   const m = freshModules({});
   stubFetch(() => ({ body: { data: { Page: { media: [
     { id: 101922, idMal: 38000, siteUrl: 'u1', title: { romaji: 'Kimetsu no Yaiba', english: 'Demon Slayer: Kimetsu no Yaiba', native: '鬼滅の刃' },
-      coverImage: { large: 'c1' }, description: '<b>Tanjiro</b> story', episodes: 26, duration: 24, status: 'FINISHED', seasonYear: 2019,
+      coverImage: { extraLarge: 'c1-extra', large: 'c1' }, description: '<b>Tanjiro</b> story', episodes: 26, duration: 24, status: 'FINISHED', seasonYear: 2019,
       season: 'SPRING', format: 'TV', startDate: { year: 2019, month: 4, day: 6 }, endDate: { year: 2019, month: 9, day: 28 },
       averageScore: 84, genres: ['Action'], studios: { nodes: [{ name: 'ufotable' }] } },
     { id: 142329, siteUrl: 'u2', title: { romaji: 'Mugen Train', english: null, native: '無限列車編' }, coverImage: { large: 'c2' },
@@ -204,10 +483,12 @@ test('AniList maps a Demon Slayer search into separate entries (no auto-pick)', 
   assert.equal(payload.results[0].description, 'Tanjiro story', 'HTML stripped');
   assert.equal(payload.results[0].score, 8.4);
   assert.equal(payload.results[0].providerIds.mal, '38000');
+  assert.equal(payload.results[0].image, 'c1-extra');
   assert.equal(payload.results[0].startDate, '2019-4-6');
   assert.equal(payload.results[0].seasonInfo.format, 'TV');
   assert.equal(payload.results[0].providerMetadata[0].provider, 'AniList');
   assert.equal(payload.results[1].title, 'Mugen Train', 'falls back to romaji when English is null');
+  assert.equal(payload.results[1].image, 'c2', 'falls back to large cover when extraLarge is unavailable');
   assert.equal(payload.results[1].subtitle, 'MOVIE · winter');
 });
 
@@ -215,13 +496,13 @@ test('Google Books maps volumes and reports fallback when empty', async () => {
   const m = freshModules({ GOOGLE_BOOKS_API_KEY: '' });
   stubFetch(() => ({ body: { items: [{ id: 'abc', volumeInfo: { title: 'The Hobbit', subtitle: 'There and Back Again',
     authors: ['J.R.R. Tolkien'], publisher: 'HarperCollins', publishedDate: '2007-09-18', pageCount: 366,
-    categories: ['Fiction'], imageLinks: { thumbnail: 'http://books/cover.jpg' }, industryIdentifiers: [{ type: 'ISBN_13', identifier: '9780007525492' }] } }] } }));
+    categories: ['Fiction'], imageLinks: { extraLarge: 'http://books/full-cover.jpg', thumbnail: 'http://books/cover.jpg' }, industryIdentifiers: [{ type: 'ISBN_13', identifier: '9780007525492' }] } }] } }));
   const payload = await m.index.runChain('books', 'hobbit');
   const b = payload.results[0];
   assert.equal(b.title, 'The Hobbit: There and Back Again');
   assert.equal(b.total, 366);
   assert.equal(b.epLength, 2);
-  assert.equal(b.image, 'https://books/cover.jpg');
+  assert.equal(b.image, 'https://books/full-cover.jpg');
   assert.equal(b.isbn, '9780007525492');
   assert.equal(b.year, '2007');
 });
@@ -251,4 +532,55 @@ test('Watched time calculation for 10 episodes at 23 minutes is 230 minutes', ()
   const minutes = watchedEpisodes * episodeMinutes;
   assert.equal(minutes, 230);
   assert.equal(minutes, watchedEpisodes * episodeMinutes, 'refreshing or reopening must not add to the stored product');
+});
+
+test('franchise model module is served as a same-origin browser module', async () => {
+  const m = freshModules({});
+  const server = m.index.server;
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const response = await realFetch(`http://127.0.0.1:${server.address().port}/franchise-model.mjs`);
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type'), /javascript/);
+    assert.match(await response.text(), /validateFranchiseHierarchy/);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('franchise operation module is served as a same-origin browser module', async () => {
+  const m = freshModules({});
+  const server = m.index.server;
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const response = await realFetch(`http://127.0.0.1:${server.address().port}/franchise-commit.mjs`);
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type'), /javascript/);
+    assert.match(await response.text(), /commitLocalFranchiseAdd/);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('legacy import module is served as a same-origin browser module', async () => {
+  const m = freshModules({});
+  const server = m.index.server;
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const response = await realFetch(`http://127.0.0.1:${server.address().port}/legacy-import.mjs`);
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type'), /javascript/);
+    assert.match(await response.text(), /prepareLegacyLibraryImport/);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
 });

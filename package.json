@@ -6,8 +6,14 @@
   "main": "server/index.js",
   "scripts": {
     "start": "node server/index.js",
-    "test": "node --test backend.test.js"
+    "test": "node --test backend.test.js franchise-commit.test.mjs franchise-model.test.mjs franchise-resolver.test.mjs franchise-stats.test.mjs legacy-import.test.mjs recovery-backup.test.mjs",
+    "test:browser": "node tests/browser_phase6.cjs"
   },
-  "engines": { "node": ">=18" },
+  "devDependencies": {
+    "playwright-core": "1.52.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
   "license": "UNLICENSED"
 }

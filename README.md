@@ -1,6 +1,6 @@
 # Abiss
 
-A personal media tracker for anime, TV shows, books and games.
+A personal media tracker for anime, manga, light novels, TV shows, books and games, with provider-verified franchise grouping.
 
 ## Quick start
 
@@ -18,6 +18,8 @@ No `npm install` is needed. The backend uses only built-in Node modules (Node 18
 | Category | Provider | Key needed? |
 |---|---|---|---|
 | Anime | AniList (GraphQL) | No |
+| Manga | AniList (GraphQL) | No |
+| Light Novels | AniList (MANGA, NOVEL format) | No |
 | TV Shows | TMDB, TVMaze | Only for TMDB |
 | Books | Google Books, Open Library | No (optional key for higher quota) |
 | Games | IGDB (via Twitch) | Yes: Twitch Client ID and Secret |
@@ -37,6 +39,9 @@ Check which providers are configured at http://localhost:3000/api/health.
 
 ```
 GET /api/anime/search?q=Demon%20Slayer
+GET /api/anime/search?q=Demon%20Slayer&type=MANGA&excludeNovel=true
+GET /api/anime/search?q=Frieren&type=MANGA&format=NOVEL
+GET /api/anime/relationships?provider=anilist&type=ANIME&id=...
 GET /api/tv/search?q=Breaking%20Bad
 GET /api/books/search?q=The%20Hobbit
 GET /api/games/search?q=Elden%20Ring
@@ -56,36 +61,53 @@ The details endpoint returns category-specific `total` and `epLength` values; IG
 
 ## Using the Add Media wizard
 
-1. Click **Add Media** (or a category's + button).
-2. Pick Anime, TV Shows, Books or Games.
+1. Use a list's **Add** row to open the wizard.
+2. Pick Anime, Manga, Light Novel, TV Shows, Books or Games.
 3. Type a title. Results appear after a short pause.
 4. Click the correct version. Series and movies are listed separately.
 5. Set your rating (required), progress and notes.
 6. Click **Add to Library**. Duplicates are blocked.
 
-Can't find it? Use **Add manually**. Manual entry works with no internet connection.
+Anime, Manga and Light Novel search share AniList, with Manga excluding NOVEL format and Light Novel selecting it. Search type does not change the selected destination category or list. Can't find it? Use **Add manually**. Manual entry works with no internet connection.
 
 Every list's Add row opens this same wizard. The destination list stays fixed if you switch search categories, and each saved row keeps its own category-specific progress units. Your rating and the external score are stored separately.
 
 ## Your data
 
-Entries stay in the same `localStorage` key (`mv_local_media`). New fields are added alongside the old ones (`provider`, `externalId`, `description`, `externalScore`, `startedAt`, `finishedAt`, `season`, `playtimeHours`, and `targetListId`). Older entries still load without changes.
+Primary library entries stay in `mv_local_media`; custom lists and wishlists retain their existing separate local stores. A franchise parent keeps the original entry ID and storage placement. Children retain their IDs and placements, and point to a parent using a scoped reference (`scope`, `containerId`, `itemId`). Categories and custom lists are placements; each item separately stores its media type and progress unit. Child relationships never move items between lists.
+
+## Franchise grouping
+
+AniList is the only provider adapter currently used for automatic relationship resolution. The app allows automatic grouping only for explicitly allowlisted, directional AniList continuation and adaptation relationship types. It uses provider identities and relationship evidence; title similarity and shared-universe membership are not sufficient. Incomplete, conflicting or unsupported paths stay separate or require user confirmation. Adding a child never adds other discovered entries to the library.
+
+The parent occupies the top-level list position. Related children expand below it and remain independently editable, rated and stored in their original category/list. Searching a child's original category can show a context row pointing to its franchise parent. Episode, chapter, volume and other progress units stay in separate buckets; unknown totals remain unknown. Child ratings and the franchise-level rating are independent. Legacy personal statuses remain as stored; only canonical **In Progress** and **Completed** values take part in franchise personal-status calculations. Official franchise status (Ongoing, Upcoming, Over, Unknown) is separate and can be overridden manually.
+
+Firebase synchronization continues to cover only the existing primary library. Automatic grouping is disabled for Firebase-backed libraries until group mutations can be safely synchronized as a unit. Custom-list and wishlist grouping is local-only, consistent with their existing sync behavior. Server-confirmed snapshots are required for cloud recovery; conflicts pause synchronization rather than replacing local edits. Matching cloud document writes merge fields and keep unrelated fields/documents. Cloud restore and live account behavior have not been verified against a Firebase emulator or a production account.
+
+## Backup, restore and recovery
+
+**Export JSON / Import JSON** keeps the legacy primary-library-only JSON array format. Older imports without franchise metadata preserve current grouping; invalid references or ambiguous identities are rejected before writes.
+
+**Full Recovery Backup / Restore Recovery** uses a separate versioned format. Local-only backups are explicitly labeled. Firebase data is included only from a server-confirmed snapshot. Restores validate the app/account and all required storage keys, merge matching cloud document fields, preserve unrelated cloud documents and do not delete cloud records. Local data is written only after cloud restore succeeds. Recovery operations are blocked while an operation journal is unresolved.
+
+Franchise-changing local writes use an operation journal and same-origin Web Lock coordination. Interrupted operations are reconciled on app startup. If recovery reports a conflict or a rollback failure, keep the backup and resolve the journal before retrying edits.
 
 ## Tests
 
 ```bash
-npm test                               # backend tests (stubbed upstream responses)
-python browser.test.py                 # real Chromium UI flow (needs Playwright)
+npm test                    # complete Node regression suite; upstream providers are mocked
+python tests/browser_v3.py   # disposable Chromium regression flow; needs Python, Playwright and Chromium
 ```
 
 ## Known limitations
 
-- Anime search and metadata use AniList exclusively. Missing AniList episode counts and runtimes remain unknown.
+- Anime, Manga and Light Novel search use AniList exclusively. Live AniList search results depend on upstream availability; missing chapter, volume, episode counts and runtimes remain unknown.
 - TheTVDB was not integrated because paid/licensing and account requirements need explicit approval and subscription confirmation.
 - Kitsu was not integrated; AniList is the sole anime metadata provider.
-- The backend tests stub upstream APIs for repeatability. `SEARCH_DIAGNOSTICS=false` disables provider/cache timing logs.
-- Mobile layout was checked at 390 px width in a headless browser. Visual review was limited, because icon rendering and some styling depend on CDN assets.
-- The status list still uses the original four values (Reading, Completed, Plan to watch, Dropped). "On hold" from the spec is not added yet, because the dashboard counts depend on these values.
+- The Node suite stubs upstream APIs for repeatability. `SEARCH_DIAGNOSTICS=false` disables provider/cache timing logs. Browser testing requires Python with `playwright` installed and an available Chromium build; the current environment lacks Python, so the checked-in Python browser script could not be run here.
+- Firebase grouping remains intentionally disabled. Live Firebase recovery and restore were not verified in this environment.
+- Custom-list and wishlist entries use their existing local-only persistence and are not added to Firebase synchronization.
+- Legacy personal status strings are preserved and are not automatically converted; legacy-only entries do not participate in canonical franchise personal-status calculations until a user chooses In Progress or Completed.
 - The old Edit modal and the other dashboard features are unchanged in this pass.
 - TMDB and TVMaze metadata is fetched independently, compared, and exposed with source-specific values.
 

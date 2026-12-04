@@ -5,7 +5,7 @@ const cache = require('../cache');
 const { request, ProviderError } = require('../http');
 
 const BASE = 'https://api.themoviedb.org/3';
-const IMG = 'https://image.tmdb.org/t/p/w500';
+const IMG = 'https://image.tmdb.org/t/p/original';
 
 function isConfigured() {
   return Boolean(config.tmdb.readAccessToken || config.tmdb.apiKey);
@@ -40,7 +40,13 @@ async function details(id) {
   const auth = authParts();
   const detail = await request('TMDB', `${BASE}/tv/${id}?language=en-US${auth.query}`, { headers: auth.headers });
   const episodes = episodeData(detail);
-  return { total: episodes.total, epLength: episodes.epLength };
+  const hasUpcomingContinuation = Boolean(detail.next_episode_to_air || detail.in_production);
+  return {
+    total: episodes.total,
+    epLength: episodes.epLength,
+    airingStatus: hasUpcomingContinuation ? 'Returning Series' : detail.status || null,
+    hasUpcomingContinuation
+  };
 }
 
 async function genreMap() {
@@ -68,6 +74,7 @@ async function search(query) {
       detail = await request('TMDB', `${BASE}/tv/${show.id}?language=en-US&append_to_response=external_ids${auth.query}`, { headers: auth.headers });
     } catch (_) {}
     const episodes = episodeData(detail);
+    const hasUpcomingContinuation = Boolean(detail.next_episode_to_air || detail.in_production);
     return {
       provider: 'TMDB',
       externalId: String(show.id),
@@ -80,7 +87,8 @@ async function search(query) {
       total: episodes.total,
       epLength: episodes.epLength,
       seriesStatus: detail.status === 'Ended' || detail.status === 'Canceled' ? 'finished' : 'ongoing',
-      airingStatus: detail.status || null,
+      airingStatus: hasUpcomingContinuation ? 'Returning Series' : detail.status || null,
+      hasUpcomingContinuation,
       seasonCount: episodes.seasonCount,
       seasons: episodes.regularSeasons.map(s => ({ seasonNumber: s.season_number, episodeCount: s.episode_count || null, name: s.name || '', episodeInfo: null })),
       image: show.poster_path ? IMG + show.poster_path : '',

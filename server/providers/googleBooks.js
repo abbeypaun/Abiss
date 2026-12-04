@@ -19,7 +19,7 @@ async function search(query) {
       total: v.pageCount || 0,
       epLength: 2,
       seriesStatus: 'finished',
-      image: (v.imageLinks?.thumbnail || v.imageLinks?.smallThumbnail || '').replace('http://', 'https://'),
+      image: (v.imageLinks?.extraLarge || v.imageLinks?.large || v.imageLinks?.medium || v.imageLinks?.thumbnail || v.imageLinks?.smallThumbnail || '').replace('http://', 'https://'),
       tags: (v.categories || []).slice(0, 4),
       year: v.publishedDate ? v.publishedDate.substring(0, 4) : '',
       subtitle: (v.authors || []).join(', ') + (v.publisher ? ` · ${v.publisher}` : ''),
