@@ -1,4 +1,6 @@
-import { createEntryRef, entryRefKey, getProviderIdentities, getProviderTypedIdentities, resolveEntryRef, shouldReplaceFranchiseReleaseEvidence, validateFranchiseHierarchy, validateFranchiseReleaseEvidence } from './franchise-model.mjs';
+import { createEntryRef, deriveFranchiseView, entryRefKey, findDuplicateMedia, franchiseContinuationAnchors, getProviderIdentities, getProviderTypedIdentities, listIdentity, providerIdentityMatches, resolveEntryRef, shouldReplaceFranchiseReleaseEvidence, validateFranchiseHierarchy, validateFranchiseContinuationProof, validateFranchiseReleaseEvidence } from './franchise-model.mjs';
+
+import { animeFranchiseIdentity, mergeFranchiseMetadataFields } from './franchise-model.mjs';
 
 export const FRANCHISE_JOURNAL_KEY = 'mv_franchise_operation_journal';
 const JOURNAL_VERSION = 1;
@@ -12,7 +14,7 @@ function storeKeyFor(scope) {
   if (scope === 'library') return 'mv_local_media';
   if (scope === 'custom') return 'mv_user_custom_lists';
   if (scope === 'wishlist') return 'mv_wishlist_store';
-  throw new Error('Unsupported franchise storage scope.');
+  throw new Error('Unsupported series storage scope.');
 }
 
 function loadContainers(storage) {
@@ -53,7 +55,7 @@ function cloneContainers(containers) {
 }
 
 function parseJournal(raw, { appId, accountId } = {}) {
-  const journal = typeof raw === 'string' ? parseJson(raw, 'Franchise operation journal') : raw;
+  const journal = typeof raw === 'string' ? parseJson(raw, 'Series operation journal') : raw;
   const storeKeys = ['mv_local_media', 'mv_user_custom_lists', 'mv_wishlist_store', 'mv_user_categories', 'mv_user_category_configs', 'mv_list_prefs'];
   if (!journal || typeof journal !== 'object' || Array.isArray(journal)
     || journal.format !== 'abiss-franchise-operation'
@@ -65,10 +67,10 @@ function parseJournal(raw, { appId, accountId } = {}) {
     || !(journal.accountId === null || typeof journal.accountId === 'string')
     || !['group-add', 'ungroup', 'store-transaction'].includes(journal.kind)
     || !Array.isArray(journal.changes)) {
-    throw new Error('Franchise operation journal is malformed or unsupported.');
+    throw new Error('Series operation journal is malformed or unsupported.');
   }
-  if (appId && journal.appId !== appId) throw new Error('Franchise operation journal belongs to another app.');
-  if ((journal.accountId || null) !== (accountId || null)) throw new Error('Franchise operation journal belongs to another account.');
+  if (appId && journal.appId !== appId) throw new Error('Series operation journal belongs to another app.');
+  if ((journal.accountId || null) !== (accountId || null)) throw new Error('Series operation journal belongs to another account.');
   if (journal.kind === 'store-transaction') {
     const seenStoreKeys = new Set();
     if (journal.changes.length || !Array.isArray(journal.storeChanges) || journal.storeChanges.length < 1
@@ -82,38 +84,38 @@ function parseJournal(raw, { appId, accountId } = {}) {
   }
   if (journal.changes.length < 1 || journal.changes.length > 2
     || journal.changes.some(change => !change || !['insert', 'franchise'].includes(change.action))) {
-    throw new Error('Franchise operation journal is malformed or unsupported.');
+    throw new Error('Series operation journal is malformed or unsupported.');
   }
   for (const change of journal.changes) {
     try { createEntryRef(change.ref?.scope, change.ref?.containerId, change.ref?.itemId); }
-    catch { throw new Error('Franchise operation journal contains an invalid entry reference.'); }
+    catch { throw new Error('Series operation journal contains an invalid entry reference.'); }
     if (change.action === 'franchise' && (!Object.hasOwn(change, 'beforeFranchise') || !Object.hasOwn(change, 'afterFranchise'))) {
-      throw new Error('Franchise operation journal is missing its recovery state.');
+      throw new Error('Series operation journal is missing its recovery state.');
     }
     if (change.action === 'insert' && (!change.entry || change.entry.id !== change.ref.itemId || !change.entry.franchise)) {
-      throw new Error('Franchise operation journal contains an invalid new entry.');
+      throw new Error('Series operation journal contains an invalid new entry.');
     }
   }
   if (!journal.parentRef || !journal.childRef || !journal.groupId
     || entryRefKey(journal.parentRef) === entryRefKey(journal.childRef)
     || !Array.isArray(journal.affectedRefs)) {
-    throw new Error('Franchise operation journal is missing its scoped operation references.');
+    throw new Error('Series operation journal is missing its scoped operation references.');
   }
   try {
     createEntryRef(journal.parentRef.scope, journal.parentRef.containerId, journal.parentRef.itemId);
     createEntryRef(journal.childRef.scope, journal.childRef.containerId, journal.childRef.itemId);
     journal.affectedRefs.forEach(ref => createEntryRef(ref.scope, ref.containerId, ref.itemId));
-  } catch { throw new Error('Franchise operation journal contains an invalid affected reference.'); }
+  } catch { throw new Error('Series operation journal contains an invalid affected reference.'); }
   if (journal.kind === 'group-add') {
     const insert = journal.changes.find(change => change.action === 'insert');
     if (!insert || entryRefKey(insert.ref) !== entryRefKey(journal.childRef)
       || insert.entry.franchise.groupId !== journal.groupId
       || insert.entry.franchise.role !== 'child'
       || entryRefKey(insert.entry.franchise.parentRef) !== entryRefKey(journal.parentRef)) {
-      throw new Error('Franchise operation journal has inconsistent group-add data.');
+      throw new Error('Series operation journal has inconsistent group-add data.');
     }
   } else if (journal.changes.some(change => change.action !== 'franchise')) {
-    throw new Error('Franchise operation journal has inconsistent ungroup data.');
+    throw new Error('Series operation journal has inconsistent ungroup data.');
   }
   return journal;
 }
@@ -135,18 +137,65 @@ function serializeChangedStores(storage, beforeContainers, afterContainers, chan
     if (key === 'mv_local_media') after.set(key, JSON.stringify(afterContainers.find(c => c.scope === 'library').items));
     else if (key === 'mv_user_custom_lists') {
       const current = parseJson(before.get(key) || '[]', 'Custom lists');
-      const changed = new Map(afterContainers.filter(c => c.scope === 'custom').map(c => [c.containerId, c.items]));
+      const affected = new Set(refs.filter(ref => ref.scope === 'custom').map(ref => ref.containerId));
+      const changed = new Map(afterContainers.filter(c => c.scope === 'custom' && affected.has(c.containerId)).map(c => [c.containerId, c.items]));
       after.set(key, JSON.stringify(current.map(list => changed.has(list.id) ? { ...list, items: changed.get(list.id) } : list)));
     } else {
       const current = parseJson(before.get(key) || '{}', 'Wishlists');
       const next = { ...current };
-      for (const container of afterContainers.filter(c => c.scope === 'wishlist')) {
+      const affected = new Set(refs.filter(ref => ref.scope === 'wishlist').map(ref => ref.containerId));
+      for (const container of afterContainers.filter(c => c.scope === 'wishlist' && affected.has(c.containerId))) {
         next[container.containerId] = { ...(next[container.containerId] || {}), items: container.items };
       }
       after.set(key, JSON.stringify(next));
     }
   }
   return { before, after };
+}
+
+// Patch provider fields on the latest records inside the same lock used by Add and restore.
+export async function saveAnimeIdentities({ storage, appId, updates, withLock }) {
+  if (!updates.length) return;
+  return withLock(async () => {
+    const containers = loadContainers(storage);
+    const changed = [];
+    for (const { ref, identity, destination, preserveIdentity = false, airedEpisodeObservedAt } of updates) {
+      const match = resolveEntryRef(containers, ref);
+      if (match.status !== 'found') continue;
+      const { item } = match.matches[0];
+      const currentIdentity = animeFranchiseIdentity(item);
+      const nextIdentity = preserveIdentity ? currentIdentity : identity;
+      if (listIdentity(ref, item) !== destination || !animeFranchiseIdentity({ ...item, shikimoriIdentity: nextIdentity })) continue;
+      if (preserveIdentity && (!animeFranchiseIdentity({ ...item, shikimoriIdentity: identity })
+        || (Number.isSafeInteger(item.airedEpisodeCount) && item.airedEpisodeCount > 0)
+        || (Number.isSafeInteger(currentIdentity?.airedEpisodeCount) && currentIdentity.airedEpisodeCount > 0)
+        || !(Number.isSafeInteger(identity.airedEpisodeCount) && identity.airedEpisodeCount > 0))) continue;
+      if (!preserveIdentity && Date.parse(currentIdentity?.observedAt) >= Date.parse(identity.observedAt)) continue;
+      if (!preserveIdentity) {
+        item.shikimoriIdentity = identity;
+      }
+      item.providerIds = { ...item.providerIds, mal: nextIdentity.malId };
+      if (Number.isSafeInteger(identity.airedEpisodeCount) && identity.airedEpisodeCount > 0) {
+        item.airedEpisodeCount = identity.airedEpisodeCount;
+        item.airedEpisodeObservedAt = airedEpisodeObservedAt || identity.observedAt;
+      }
+      changed.push({ ref, identity: nextIdentity });
+    }
+    if (!changed.length) return;
+    const { before, after } = serializeChangedStores(storage, containers, containers, changed);
+    await commitLocalStoreTransaction({ storage, appId, changes: [...after].map(([key, value]) => ({ key, before: before.get(key), after: value })) });
+    return changed;
+  });
+}
+
+// Called while the Series lock is held, after the response's group signature has been checked.
+export async function persistSeriesVerification(storage, appId, ref, groupId, fields) {
+  const containers = loadContainers(storage);
+  const latest = itemFor(containers, ref);
+  setContainerItems(containers, ref, () => mergeFranchiseMetadataFields(latest, groupId, fields));
+  const { before, after } = serializeChangedStores(storage, containers, containers, [{ ref }]);
+  const key = storeKeyFor(ref.scope);
+  await commitLocalStoreTransaction({ storage, appId, changes: [{ key, before: before.get(key), after: after.get(key) }] });
 }
 
 export function validateFranchiseJournal(value, options = {}) {
@@ -207,9 +256,52 @@ export async function commitLocalStoreTransaction({ storage, appId, accountId = 
   });
 }
 
+export function getSeriesRemovalSelection(containers, parentRef, destination) {
+  const parentKey = entryRefKey(parentRef);
+  const group = deriveFranchiseView(containers).groups.find(entry => entryRefKey(entry.parentRef) === parentKey);
+  if (!group || listIdentity(parentRef, group.parent) !== destination) throw new Error('The series is no longer in this list.');
+  const localChildren = group.children.filter(({ ref, item }) => listIdentity(ref, item) === destination);
+  return {
+    groupId: group.groupId,
+    title: group.parent.franchise.displayTitle || group.parent.title,
+    refs: [parentRef, ...localChildren.map(child => child.ref)],
+    crossListCount: group.children.length - localChildren.length
+  };
+}
+
+export async function commitLocalSeriesRemoval({ storage, appId, accountId = null, parentRef, destination, selection, action, withLock }) {
+  if (!['ungroup', 'delete'].includes(action)) throw new TypeError('Choose a supported series action.');
+  return withLock(async () => {
+    const beforeContainers = loadContainers(storage);
+    if (!validateFranchiseHierarchy(beforeContainers).valid) throw new Error('Existing series references need repair.');
+    const current = getSeriesRemovalSelection(beforeContainers, parentRef, destination);
+    if (current.crossListCount) throw new Error('Remove the linked members in their own lists before changing this series.');
+    const memberKeys = refs => refs.map(entryRefKey).sort();
+    if (current.groupId !== selection?.groupId || JSON.stringify(memberKeys(current.refs)) !== JSON.stringify(memberKeys(selection.refs))) {
+      throw new Error('Series membership changed. Reopen the confirmation to review the current members.');
+    }
+
+    const afterContainers = cloneContainers(beforeContainers);
+    for (const ref of current.refs) {
+      setContainerItems(afterContainers, ref, item => {
+        if (action === 'delete') return null;
+        const { franchise, ...record } = item;
+        return { ...record, groupingIndependent: true };
+      });
+    }
+    if (!validateFranchiseHierarchy(afterContainers).valid) throw new Error('This change would leave an invalid series relationship.');
+    const { before, after } = serializeChangedStores(storage, beforeContainers, afterContainers, current.refs.map(ref => ({ ref })));
+    await commitLocalStoreTransaction({
+      storage, appId, accountId,
+      changes: [...after].map(([key, value]) => ({ key, before: before.get(key), after: value }))
+    });
+    return current.refs.length;
+  });
+}
+
 export async function commitLocalFranchiseAdd({
   storage, appId, accountId = null, parentRef, child, operationId,
-  groupId, evidence, releaseEvidence = null, candidate = null, withLock = async operation => operation()
+  groupId, evidence, releaseEvidence = null, continuationProof = null, candidate = null, withLock = async operation => operation()
 }) {
   if (!storage || !appId || !parentRef || !(child?.itemId || child?.entry?.id)) throw new TypeError('Storage, app ID, parent reference and child are required.');
   const normalizedParentRef = createEntryRef(parentRef.scope, parentRef.containerId, parentRef.itemId);
@@ -218,12 +310,14 @@ export async function commitLocalFranchiseAdd({
   const opId = operationId || globalThis.crypto?.randomUUID?.() || `op_${Date.now()}_${Math.random().toString(36).slice(2)}`;
 
   return withLock(async () => {
-    if (storage.getItem(FRANCHISE_JOURNAL_KEY) !== null) throw new Error('A previous franchise operation needs recovery first.');
+    if (storage.getItem(FRANCHISE_JOURNAL_KEY) !== null) throw new Error('A previous series operation needs recovery first.');
     const beforeContainers = loadContainers(storage);
     const parent = itemFor(beforeContainers, normalizedParentRef);
+    const destination = listIdentity(childRef, child.entry);
+    if (listIdentity(normalizedParentRef, parent) !== destination) throw new Error('Series members must belong to the same list.');
     const hierarchy = validateFranchiseHierarchy(beforeContainers);
-    if (!hierarchy.valid) throw new Error('Existing franchise references are invalid; no data was changed.');
-    if (parent.franchise && parent.franchise.role !== 'parent') throw new Error('The selected existing entry is no longer a valid franchise parent.');
+    if (!hierarchy.valid) throw new Error('Existing series references are invalid; no data was changed.');
+    if (parent.franchise && parent.franchise.role !== 'parent') throw new Error('The selected existing entry is no longer a valid series parent.');
     if (candidate) {
       if (entryRefKey(candidate.ref) !== entryRefKey(normalizedParentRef) || !Array.isArray(candidate.matchedRefs) || !Array.isArray(candidate.evidence)) {
         throw new Error('The relationship candidate is invalid or stale.');
@@ -231,20 +325,23 @@ export async function commitLocalFranchiseAdd({
       for (const matchedRef of candidate.matchedRefs) {
         const matched = itemFor(beforeContainers, matchedRef);
         const evidenceMatch = candidate.evidence.find(item => entryRefKey(item.matchedRef) === entryRefKey(matchedRef));
-        if (!evidenceMatch || !getProviderIdentities(matched).some(identity => identity.provider === evidenceMatch.identity?.provider
-          && identity.providerId === String(evidenceMatch.identity?.providerId ?? ''))) {
+        if (evidence.kind === 'franchise-membership' && (!animeFranchiseIdentity(matched)?.franchiseKey
+          || animeFranchiseIdentity(matched).franchiseKey !== animeFranchiseIdentity(child.entry)?.franchiseKey
+          || evidence.franchiseKey !== animeFranchiseIdentity(matched).franchiseKey)) throw new Error('The verified franchise identity changed.');
+        if (parent.groupingIndependent || matched.groupingIndependent || listIdentity(matchedRef, matched) !== destination || !evidenceMatch
+          || !getProviderIdentities(matched).some(identity => evidenceMatch.identity && providerIdentityMatches(identity, evidenceMatch.identity))) {
           throw new Error('The relationship candidate changed before saving.');
         }
         if (matched.franchise?.role === 'child' && entryRefKey(matched.franchise.parentRef) !== entryRefKey(normalizedParentRef)) {
           throw new Error('The matched entry was re-parented before saving.');
         }
         if (matched.franchise && matched.franchise.role !== 'parent' && matched.franchise.role !== 'child') {
-          throw new Error('The matched entry has an invalid franchise role.');
+          throw new Error('The matched entry has an invalid series role.');
         }
       }
     }
     const resolvedGroupId = parent.franchise?.groupId || groupId;
-    if (typeof resolvedGroupId !== 'string' || !resolvedGroupId) throw new Error('A stable franchise group ID is required.');
+    if (typeof resolvedGroupId !== 'string' || !resolvedGroupId) throw new Error('A stable series group ID is required.');
     let parentAfter = parent.franchise ? parent : {
       ...parent,
       franchise: { role: 'parent', groupId: resolvedGroupId, parentRef: null, promotedFromStandalone: true }
@@ -263,30 +360,40 @@ export async function commitLocalFranchiseAdd({
     const childContainer = beforeContainers.find(c => c.scope === childRef.scope && c.containerId === childRef.containerId);
     if (!childContainer) throw new Error('The selected destination no longer exists.');
     if (childContainer.items.some(item => String(item.id) === childRef.itemId)) throw new Error('An item with this ID already exists in the destination.');
-    const newIdentities = getProviderIdentities(childEntry);
-    const sameDestination = item => childRef.scope !== 'library'
-      || (item.targetListId || item.category) === (childEntry.targetListId || childEntry.category);
-    if (newIdentities.some(identity => childContainer.items.some(item => sameDestination(item) && getProviderIdentities(item).some(existing => (
-      existing.provider === identity.provider && existing.providerId === identity.providerId
-    ))))) throw new Error('This provider item is already in the destination.');
+    if (findDuplicateMedia(childEntry, childContainer.items.filter(item => listIdentity(childRef, item) === destination))) {
+      throw new Error('This provider item is already in the destination.');
+    }
 
-    if (releaseEvidence) {
-      const currentMembers = beforeContainers.flatMap(container => container.items)
-        .filter(item => item === parent || (item.franchise?.role === 'child'
-          && item.franchise.groupId === resolvedGroupId
-          && entryRefKey(item.franchise.parentRef) === entryRefKey(normalizedParentRef)));
+    const currentMembers = childContainer.items.filter(item => listIdentity(childRef, item) === destination)
+      .filter(item => item === parent || (item.franchise?.role === 'child'
+        && item.franchise.groupId === resolvedGroupId
+        && entryRefKey(item.franchise.parentRef) === entryRefKey(normalizedParentRef)));
+    const keys = new Set([...currentMembers, childEntry].map(item => animeFranchiseIdentity(item)?.franchiseKey).filter(Boolean));
+    if (keys.size > 1) throw new Error('The verified franchise identity changed. Retry grouping.');
+    if (releaseEvidence || continuationProof) {
       const expectedIdentities = [...currentMembers.flatMap(getProviderTypedIdentities), ...getProviderTypedIdentities(childEntry)];
-      const validation = validateFranchiseReleaseEvidence(releaseEvidence, expectedIdentities);
-      if (!validation.valid || !validation.fresh) throw new Error('The provider release evidence is incomplete, stale, or unrelated to this franchise.');
-      if (shouldReplaceFranchiseReleaseEvidence(parentAfter.franchise.releaseEvidence, releaseEvidence, expectedIdentities)) {
-        parentAfter = { ...parentAfter, franchise: { ...parentAfter.franchise, releaseEvidence } };
+      if (releaseEvidence) {
+        const validation = validateFranchiseReleaseEvidence(releaseEvidence, expectedIdentities);
+        if (!validation.valid || !validation.fresh) throw new Error('The provider release evidence is incomplete, stale, or unrelated to this series.');
+        if (shouldReplaceFranchiseReleaseEvidence(parentAfter.franchise.releaseEvidence, releaseEvidence, expectedIdentities)) {
+          parentAfter = { ...parentAfter, franchise: { ...parentAfter.franchise, releaseEvidence } };
+        }
+      }
+      if (continuationProof) {
+        const prior = parentAfter.franchise.continuationProof;
+        const anchors = franchiseContinuationAnchors(parent, [...currentMembers.filter(item => item !== parent), childEntry]);
+        const existing = validateFranchiseContinuationProof(prior, anchors);
+        if (validateFranchiseContinuationProof(continuationProof, anchors).fresh
+          && (!existing.valid || Date.parse(continuationProof.observedAt) > Date.parse(prior.invalidatedAt || prior.observedAt))) {
+          parentAfter = { ...parentAfter, franchise: { ...parentAfter.franchise, continuationProof } };
+        }
       }
     }
 
     const afterContainers = cloneContainers(beforeContainers);
     setContainerItems(afterContainers, normalizedParentRef, current => current ? { ...current, franchise: parentAfter.franchise } : null);
     setContainerItems(afterContainers, childRef, () => childEntry);
-    if (!validateFranchiseHierarchy(afterContainers).valid) throw new Error('The proposed franchise hierarchy is invalid; no data was changed.');
+    if (!validateFranchiseHierarchy(afterContainers).valid) throw new Error('The proposed series hierarchy is invalid; no data was changed.');
 
     const changes = [{ action: 'insert', ref: childRef, entry: childEntry }];
     if (JSON.stringify(parent.franchise ?? null) !== JSON.stringify(parentAfter.franchise ?? null)) {
@@ -301,7 +408,7 @@ export async function commitLocalFranchiseAdd({
     };
     validateFranchiseJournal(journal, { appId, accountId });
     storage.setItem(FRANCHISE_JOURNAL_KEY, JSON.stringify(journal));
-    if (storage.getItem(FRANCHISE_JOURNAL_KEY) === null) throw new Error('Could not persist the franchise operation journal; no records were changed.');
+    if (storage.getItem(FRANCHISE_JOURNAL_KEY) === null) throw new Error('Could not persist the series operation journal; no records were changed.');
 
     const attempted = [];
     try {
@@ -313,7 +420,7 @@ export async function commitLocalFranchiseAdd({
       }
       const committed = loadContainers(storage);
       if (!validateFranchiseHierarchy(committed).valid || itemFor(committed, childRef).franchise?.groupId !== resolvedGroupId) {
-        throw new Error('The committed franchise could not be verified.');
+        throw new Error('The committed series could not be verified.');
       }
       storage.removeItem(FRANCHISE_JOURNAL_KEY);
       return { operationId: opId, parentRef: normalizedParentRef, childRef, groupId: resolvedGroupId };
@@ -331,7 +438,7 @@ export async function commitLocalFranchiseAdd({
         catch (rollbackError) { rollbackErrors.push(rollbackError); }
       }
       if (rollbackErrors.length) {
-        throw new AggregateError([error, ...rollbackErrors], `Franchise operation failed and recovery is required: ${rollbackErrors.map(e => e.message).join('; ')}`);
+        throw new AggregateError([error, ...rollbackErrors], `Series operation failed and recovery is required: ${rollbackErrors.map(e => e.message).join('; ')}`);
       }
       throw error;
     }
@@ -346,12 +453,12 @@ export async function commitLocalFranchiseUngroup({
   const normalizedChildRef = createEntryRef(childRef.scope, childRef.containerId, childRef.itemId);
   const opId = operationId || globalThis.crypto?.randomUUID?.() || `op_${Date.now()}_${Math.random().toString(36).slice(2)}`;
   return withLock(async () => {
-    if (storage.getItem(FRANCHISE_JOURNAL_KEY) !== null) throw new Error('A previous franchise operation needs recovery first.');
+    if (storage.getItem(FRANCHISE_JOURNAL_KEY) !== null) throw new Error('A previous series operation needs recovery first.');
     const beforeContainers = loadContainers(storage);
-    if (!validateFranchiseHierarchy(beforeContainers).valid) throw new Error('Existing franchise references are invalid; no data was changed.');
+    if (!validateFranchiseHierarchy(beforeContainers).valid) throw new Error('Existing series references are invalid; no data was changed.');
     const child = itemFor(beforeContainers, normalizedChildRef);
     const relation = child.franchise;
-    if (relation?.role !== 'child') throw new Error('This entry is not a valid franchise child.');
+    if (relation?.role !== 'child') throw new Error('This entry is not a valid series child.');
     const parentRef = createEntryRef(relation.parentRef?.scope, relation.parentRef?.containerId, relation.parentRef?.itemId);
     const parent = itemFor(beforeContainers, parentRef);
     const otherChildren = beforeContainers.flatMap(container => container.items.map(item => ({ container, item })))
@@ -359,9 +466,10 @@ export async function commitLocalFranchiseUngroup({
         && item.franchise.groupId === relation.groupId
         && entryRefKey(item.franchise.parentRef) === entryRefKey(parentRef)
         && !(container.scope === normalizedChildRef.scope && container.containerId === normalizedChildRef.containerId && item.id === normalizedChildRef.itemId));
-    const childAfter = { ...child };
+    const childAfter = { ...child, groupingIndependent: true };
     delete childAfter.franchise;
-    const parentAfterFranchise = parent.franchise?.promotedFromStandalone && otherChildren.length === 0 ? null : parent.franchise;
+    const sameList = listIdentity(normalizedChildRef, child) === listIdentity(parentRef, parent);
+    const parentAfterFranchise = sameList && parent.franchise?.promotedFromStandalone && otherChildren.length === 0 ? null : parent.franchise;
     const afterContainers = cloneContainers(beforeContainers);
     setContainerItems(afterContainers, normalizedChildRef, () => childAfter);
     const changes = [{ action: 'franchise', ref: normalizedChildRef, beforeFranchise: relation, afterFranchise: null }];
@@ -383,7 +491,7 @@ export async function commitLocalFranchiseUngroup({
     };
     validateFranchiseJournal(journal, { appId, accountId });
     storage.setItem(FRANCHISE_JOURNAL_KEY, JSON.stringify(journal));
-    if (storage.getItem(FRANCHISE_JOURNAL_KEY) === null) throw new Error('Could not persist the franchise operation journal; no records were changed.');
+    if (storage.getItem(FRANCHISE_JOURNAL_KEY) === null) throw new Error('Could not persist the series operation journal; no records were changed.');
     const attempted = [];
     try {
       for (const [key, value] of after) {
@@ -415,7 +523,7 @@ export async function commitLocalFranchiseUngroup({
 }
 
 export async function recoverLocalFranchiseJournal({ storage, appId, accountId = null, withLock = async operation => operation() } = {}) {
-  if (!storage) throw new TypeError('Storage is required to recover a franchise operation.');
+  if (!storage) throw new TypeError('Storage is required to recover a series operation.');
   return withLock(async () => {
     const raw = storage.getItem(FRANCHISE_JOURNAL_KEY);
     if (raw === null) return { status: 'none' };

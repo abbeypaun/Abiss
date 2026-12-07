@@ -49,6 +49,8 @@ function providerMetadata(source) {
     mediaType: source.mediaType || null,
     progressUnit: source.progressUnit || null,
     releaseStatus: source.releaseStatus || null,
+    releaseObservedAt: source.releaseObservedAt || null,
+    hasUpcomingContinuation: Boolean(source.hasUpcomingContinuation),
     total: source.total ?? null,
     epLength: source.epLength ?? null,
     season: source.season ?? null,

@@ -1,4 +1,4 @@
-import { getProviderIdentities, validateFranchiseHierarchy } from './franchise-model.mjs';
+import { getProviderIdentities, listIdentity, providerIdentityMatches, validateFranchiseHierarchy } from './franchise-model.mjs';
 
 function validItem(item) {
   return item && typeof item === 'object' && !Array.isArray(item)
@@ -16,7 +16,7 @@ export function prepareLegacyLibraryImport(currentItems, importedItems, containe
     ids.add(item.id);
     if (Object.hasOwn(item, 'franchise') && item.franchise !== null
       && (!item.franchise || typeof item.franchise !== 'object' || Array.isArray(item.franchise))) {
-      throw new Error(`Imported franchise metadata for ${item.id} is invalid.`);
+      throw new Error(`Imported series metadata for ${item.id} is invalid.`);
     }
   }
 
@@ -38,10 +38,12 @@ export function prepareLegacyLibraryImport(currentItems, importedItems, containe
   const identities = new Map();
   for (const item of stagedItems) {
     for (const identity of getProviderIdentities(item)) {
-      const key = `${identity.provider}:${identity.providerId}`;
-      const prior = identities.get(key);
-      if (prior && prior !== item.id) throw new Error(`Provider identity ${key} is duplicated by ${prior} and ${item.id}.`);
-      identities.set(key, item.id);
+      const key = JSON.stringify([listIdentity({ scope: 'library' }, item), identity.provider, identity.providerId]);
+      const matches = identities.get(key) || [];
+      const prior = matches.find(saved => providerIdentityMatches(saved.identity, identity));
+      if (prior) throw new Error(`Provider identity ${identity.provider}:${identity.providerId} is duplicated by ${prior.id} and ${item.id}.`);
+      matches.push({ identity, id: item.id });
+      identities.set(key, matches);
     }
   }
 
@@ -52,6 +54,6 @@ export function prepareLegacyLibraryImport(currentItems, importedItems, containe
     stagedContainers.push({ scope: 'library', containerId: 'primary', items: stagedItems });
   }
   const hierarchy = validateFranchiseHierarchy(stagedContainers);
-  if (!hierarchy.valid) throw new Error(`The import would create or preserve an invalid franchise hierarchy (${hierarchy.issues[0]?.code || 'unknown issue'}); no data was changed.`);
+  if (!hierarchy.valid) throw new Error(`The import would create or preserve an invalid series hierarchy (${hierarchy.issues[0]?.code || 'unknown issue'}); no data was changed.`);
   return stagedItems;
 }

@@ -17,7 +17,8 @@ def check(name, cond, detail=""):
     print(("PASS " if cond else "FAIL ") + name + (f"  [{detail}]" if detail and not cond else ""))
 
 # Start the real backend with NO provider credentials (so tests reflect a fresh install)
-env = dict(os.environ, PORT=str(PORT), TWITCH_CLIENT_ID="", TWITCH_CLIENT_SECRET="", TMDB_READ_ACCESS_TOKEN="", TMDB_API_KEY="")
+env = {k: os.environ[k] for k in ("PATH", "SystemRoot") if k in os.environ}
+env.update(PORT=str(PORT), NODE_ENV="test")
 srv = subprocess.Popen(["node", "server/index.js"], cwd=PROJECT_ROOT, env=env,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 time.sleep(1.2)
@@ -67,10 +68,25 @@ def route_handler(route, request):
         return route.fulfill(status=200, content_type="application/javascript", body=FIREBASE_STUB)
     if url.startswith("https://fonts.googleapis.com") or url.startswith("https://fonts.gstatic"):
         return route.fulfill(status=200, content_type="text/css", body="")
-    if url.startswith("https://graphql.anilist.co"):
-        return route.fulfill(status=200, content_type="application/json", headers={"Access-Control-Allow-Origin": "*"}, body=json.dumps(ANILIST))
-    if url.startswith("https://www.googleapis.com/books"):
-        return route.fulfill(status=200, content_type="application/json", headers={"Access-Control-Allow-Origin": "*"}, body=json.dumps(BOOKS))
+    if "/api/anime/search?" in url:
+        results = [
+            {"provider": "AniList", "providerType": "ANIME", "externalId": str(media["id"]),
+             "title": media["title"]["english"], "originalTitle": media["title"]["native"],
+             "image": media["coverImage"]["large"], "total": media["episodes"], "epLength": media["duration"],
+             "format": media["format"], "score": media["averageScore"] / 10}
+            for media in ANILIST["data"]["Page"]["media"]
+        ]
+        return route.fulfill(json={"ok": True, "provider": "AniList", "results": results})
+    if "/api/anime/relationships?" in url:
+        return route.fulfill(status=503, json={"ok": False, "error": {"message": "Relationships unavailable in this fixture."}})
+    if "/api/games/search?" in url:
+        return route.fulfill(status=503, json={"ok": False, "error": {"message": "IGDB is not configured", "code": "NOT_CONFIGURED"}})
+    if "/api/books/search?" in url:
+        volume = BOOKS["items"][0]["volumeInfo"]
+        return route.fulfill(json={"ok": True, "results": [{
+            "provider": "Google Books", "externalId": "hob1", "title": f"{volume['title']}: {volume['subtitle']}",
+            "image": volume["imageLinks"]["thumbnail"], "total": volume["pageCount"]
+        }]})
     if url.startswith("https://img.test") or url.startswith("http://img.test"):
         return route.fulfill(status=200, content_type="image/png", body=PNG)
     if url.startswith("http://localhost"):
@@ -107,7 +123,7 @@ try:
         expect(page.locator("#add-wizard")).to_be_visible()
         check("list Add button opens wizard", page.locator("#add-wizard").is_visible())
         tabs = page.locator("#wiz-categories button")
-        check("wizard shows 4 category options", tabs.count() == 4, f"found {tabs.count()}")
+        check("wizard shows six search categories", tabs.count() == 6, f"found {tabs.count()}")
         check("wizard starts on Anime", "anime" in (page.locator("#wiz-query").get_attribute("placeholder") or "").lower() and page.get_attribute("#wiz-categories button:has-text('Anime')", "aria-selected") == "true")
 
         # --- Anime search: backend unreachable offline -> public AniList fallback ---
@@ -129,14 +145,12 @@ try:
         check("confirm removed status, dates and tags sections",
               page.locator("#wiz-statuses, #wiz-series, #wiz-start, #wiz-finish, #wiz-tags").count() == 0)
 
-        # Save without rating must be blocked
-        page.click("#wiz-save")
-        check("rating required before saving", page.locator("#wiz-error").is_visible() and "rating" in page.inner_text("#wiz-error").lower())
+        check("rating defaults to Unrated", page.locator("#wiz-rating-label").inner_text() == "Unrated")
 
         page.locator("#wiz-ratings button", has_text="9").click()
         check("rating chip selectable", page.get_attribute("#wiz-ratings button:has-text('9')", "aria-pressed") == "true")
         page.fill("#wiz-notes", "Beautiful film")
-        page.click("#wiz-save")
+        page.get_by_role("button", name="Add to Library", exact=True).click()
         page.wait_for_timeout(300)
 
         saved = page.evaluate("JSON.parse(localStorage.getItem('mv_local_media')||'[]')")
@@ -162,14 +176,15 @@ try:
         page.locator("#wiz-results button", has_text="Mugen Train").click()
         page.locator("#wiz-ratings button", has_text="7").click()
         page.click("#wiz-save")
+        expect(page.locator("#wiz-error")).to_contain_text("already in")
         check("duplicate entry is blocked", page.locator("#wiz-error").is_visible() and "already" in page.inner_text("#wiz-error"))
         count_saved = page.evaluate("JSON.parse(localStorage.getItem('mv_local_media')||'[]').filter(i=>i.title==='Demon Slayer: Mugen Train').length")
         check("no duplicate written to storage", count_saved == 1, str(count_saved))
-        page.keyboard.press("Escape") if False else None
         page.click("#add-wizard button[aria-label='Close']")
         check("close button dismisses wizard", page.locator("#add-wizard").is_hidden())
 
         # --- Games: backend says IGDB not configured -> clear message, no fake results ---
+        page.click("#cat-Game")
         page.locator("input[id^='quick-add-input-']").first.locator("xpath=ancestor::form").locator("button[type=submit]").click()
         page.locator("#wiz-categories button", has_text="Games").click()
         page.fill("#wiz-query", "elden ring")
@@ -194,9 +209,11 @@ try:
             check("manual entry has category Game", manual.get("category") == "Game")
             check("manual entry provider = Manual", manual.get("provider") == "Manual")
             check("manual game playtime stored", manual.get("playtimeHours") == 12.5, str(manual.get("playtimeHours")))
-            check("manual game uses category defaults", manual.get("total") == 0 and manual.get("epLength") == 60)
+            check("manual game keeps unknown total and runtime", manual.get("total") is None and manual.get("epLength") is None)
+            check("manual game hours contribute to time statistics", page.locator("#quick-time").inner_text().strip() == "12h 30m")
 
-        # --- Books via Google Books (public fallback) ---
+        # --- Books via Google Books ---
+        page.click("#cat-Book")
         page.locator("input[id^='quick-add-input-']").first.locator("xpath=ancestor::form").locator("button[type=submit]").click()
         page.locator("#wiz-categories button", has_text="Books").click()
         page.fill("#wiz-query", "hobbit")
@@ -217,6 +234,7 @@ try:
         check("no uncaught page errors during flow", not page_errors, "; ".join(page_errors)[:400])
 
         # Screenshots for visual review
+        page.click("#cat-Anime")
         page.screenshot(path=str(ARTIFACT_DIR / "library.png"), full_page=False)
         page.locator("input[id^='quick-add-input-']").first.locator("xpath=ancestor::form").locator("button[type=submit]").click()
         page.locator("#wiz-categories button", has_text="Anime").click()
@@ -236,8 +254,8 @@ try:
         mp.locator("input[id^='quick-add-input-']").first.locator("xpath=ancestor::form").locator("button[type=submit]").click()
         mp.fill("#wiz-query", "demon slayer"); mp.wait_for_timeout(900)
         expect(mp.locator("#wiz-results button").first).to_be_visible(timeout=8000)
-        check("mobile: wizard fits viewport width", mp.evaluate("document.querySelector('#add-wizard [role=dialog]').getBoundingClientRect().width <= 390"))
-        check("mobile: 4 category tabs visible", mp.locator("#wiz-categories button").count() == 4 and mp.locator("#wiz-categories button").first.is_visible())
+        check("mobile: wizard fits viewport width", mp.evaluate("document.querySelector('#wiz-panel').getBoundingClientRect().width <= 390"))
+        check("mobile: six search categories visible", mp.locator("#wiz-categories button").count() == 6 and mp.locator("#wiz-categories button").first.is_visible())
         mp.screenshot(path=str(ARTIFACT_DIR / "mobile_results.png"))
         mctx.close()
         browser.close()

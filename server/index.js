@@ -11,6 +11,7 @@ const config = require('./config');
 const cache = require('./cache');
 const { ProviderError } = require('./http');
 const anilist = require('./providers/anilist');
+const shikimori = require('./providers/shikimori');
 const tmdb = require('./providers/tmdb');
 const tvmaze = require('./providers/tvmaze');
 const googleBooks = require('./providers/googleBooks');
@@ -28,6 +29,21 @@ const LEGACY_IMPORT_FILE = path.join(ROOT, 'legacy-import.mjs');
 const animeInflight = new Map();
 const anilistRelationshipInflight = new Map();
 const anilistRelationshipTtlMs = 30 * 1000;
+let anilistRetryUntil = 0;
+
+async function callAniList(request) {
+  const wait = Math.ceil((anilistRetryUntil - Date.now()) / 1000);
+  if (wait > 0) throw new ProviderError('AniList', 'AniList rate limit reached. Please try again later.', 429, 'RATE_LIMITED', String(wait));
+  try { return await request(); }
+  catch (error) {
+    if (error.status === 429) {
+      const retry = error.retryAfter;
+      const until = /^\d+$/.test(retry || '') ? Date.now() + Number(retry) * 1000 : Date.parse(retry);
+      anilistRetryUntil = until > Date.now() ? until : Date.now() + 30_000;
+    }
+    throw error;
+  }
+}
 const franchiseResolverModule = import('../franchise-resolver.mjs');
 const ANIME_SEARCH_TTL_MS = 5 * 60 * 1000;
 
@@ -53,7 +69,7 @@ function cachedAnimeSearch(query, searchType = 'ANIME') {
 
   logSearchMetric({ provider: 'AniList', cache: 'miss' });
   const startedAt = Date.now();
-  const request = anilist.search(query, search).then(results => {
+  const request = callAniList(() => anilist.search(query, search)).then(results => {
     logSearchMetric({ provider: 'AniList', durationMs: Date.now() - startedAt, resultCount: results.length });
     if (results.length) cache.set(key, results, ANIME_SEARCH_TTL_MS);
     return results;
@@ -84,13 +100,15 @@ const CHAINS = {
   ]
 };
 
-function send(res, status, body) {
+function send(res, status, body, headers = {}) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type'
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Expose-Headers': 'Retry-After',
+    ...headers
   });
   res.end(JSON.stringify(body));
 }
@@ -102,6 +120,7 @@ function sendError(res, status, code, message, provider = null, headers = {}) {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Expose-Headers': 'Retry-After',
     ...headers
   });
   res.end(JSON.stringify({ ok: false, error: { code, message, provider } }));
@@ -114,13 +133,14 @@ function cachedAniListRelationships(providerType, providerId) {
     requestSource,
     observation: {
       provider: 'anilist', providerType, providerId: String(providerId),
-      observedAt: new Date(record.storedAt).toISOString(), expiresAt: new Date(record.expires).toISOString()
+      observedAt: new Date(record.storedAt).toISOString(), expiresAt: new Date(record.expires).toISOString(),
+      freshnessHours: config.releaseEvidenceHours
     }
   });
   const cached = cache.getRecord(key);
   if (cached) return Promise.resolve(withObservation(cached, 'cache'));
   if (anilistRelationshipInflight.has(key)) return anilistRelationshipInflight.get(key).then(value => ({ ...value, requestSource: 'inflight' }));
-  const request = anilist.getRelationships(providerType, providerId)
+  const request = callAniList(() => anilist.getRelationships(providerType, providerId))
     .then(result => {
       cache.set(key, result, anilistRelationshipTtlMs);
       return withObservation(cache.getRecord(key), 'upstream');
@@ -130,7 +150,7 @@ function cachedAniListRelationships(providerType, providerId) {
   return request;
 }
 
-async function runAniListRelationshipGraph(providerType, providerId, { directOnly = false, pathTargets = [] } = {}) {
+async function runAniListRelationshipGraph(providerType, providerId, { directOnly = false, continuationOnly = false, pathTargets = [] } = {}) {
   if (!['ANIME', 'MANGA'].includes(providerType)) throw new ProviderError('AniList', 'Unsupported AniList media type.', 400, 'BAD_QUERY');
   const id = String(providerId || '');
   if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) {
@@ -140,13 +160,14 @@ async function runAniListRelationshipGraph(providerType, providerId, { directOnl
   const root = { provider: 'anilist', providerType, providerId: id };
   const pathOnly = Array.isArray(pathTargets) && pathTargets.length > 0;
   return resolveRelationshipGraph(root, cachedAniListRelationships, {
-    maxDepth: directOnly ? 1 : 4,
+    maxDepth: directOnly ? 1 : continuationOnly ? 6 : 4,
     maxNodes: 25,
     maxRequests: directOnly ? 1 : 8,
     concurrency: directOnly ? 1 : 2,
     timeoutMs: directOnly ? 5000 : 12000,
     directOnly,
     pathOnly,
+    continuationOnly,
     pathTargets
   });
 }
@@ -319,7 +340,8 @@ function handleSearch(category) {
       const message = status === 503 || status === 504 || status === 502
         ? (status === 503 ? err.message : `${err.message} Please try again in a moment.`)
         : 'Search failed. Please try again.';
-      return sendError(res, status, code, message, err.provider || null);
+      return sendError(res, status, code, message, err.provider || null,
+        err.retryAfter ? { 'Retry-After': err.retryAfter } : {});
     }
   };
 }
@@ -354,7 +376,8 @@ async function handleDetails(req, res, url) {
     const message = status < 500 || status === 503
       ? err.message
       : `${err.message} Please try again in a moment.`;
-    return sendError(res, status, err.code || 'UPSTREAM_ERROR', message, err.provider || provider || null);
+    return sendError(res, status, err.code || 'UPSTREAM_ERROR', message, err.provider || provider || null,
+      err.retryAfter ? { 'Retry-After': err.retryAfter } : {});
   }
 }
 
@@ -364,21 +387,23 @@ async function handleAniListRelationships(req, res, url) {
   const scope = url.searchParams.get('scope') || 'franchise';
   const targetIds = (url.searchParams.get('targets') || '').split(',').filter(Boolean);
   try {
-    if (!['direct', 'paths', 'franchise'].includes(scope)) throw new ProviderError('AniList', 'Unsupported relationship resolution scope.', 400, 'BAD_QUERY');
+    if (!['direct', 'paths', 'continuation', 'franchise'].includes(scope)) throw new ProviderError('AniList', 'Unsupported relationship resolution scope.', 400, 'BAD_QUERY');
     if (scope === 'paths' && (!targetIds.length || targetIds.length > 512 || targetIds.some(target => !/^[1-9]\d*$/.test(target)))) {
       throw new ProviderError('AniList', 'Relationship path lookup needs 1–512 valid saved AniList IDs.', 400, 'BAD_QUERY');
     }
     const graph = await runAniListRelationshipGraph(providerType, id, {
       directOnly: scope === 'direct',
+      continuationOnly: scope === 'continuation',
       pathTargets: scope === 'paths' ? [...new Set(targetIds)].map(providerId => ({ provider: 'anilist', providerType, providerId })) : []
     });
     if (res.destroyed) return;
     const rateLimit = graph.issues.find(issue => issue.code === 'rate-limited');
-    if (rateLimit) {
+    const retryHeaders = rateLimit?.retryAfter ? { 'Retry-After': rateLimit.retryAfter } : {};
+    if (rateLimit && (scope !== 'continuation' || !Object.keys(graph.observations).length)) {
       return sendError(res, 429, 'RATE_LIMITED', 'AniList rate limit reached. Please try again later.', 'AniList',
-        rateLimit.retryAfter ? { 'Retry-After': rateLimit.retryAfter } : {});
+        retryHeaders);
     }
-    return send(res, 200, { ok: true, provider: 'AniList', graph });
+    return send(res, 200, { ok: true, provider: 'AniList', graph }, retryHeaders);
   } catch (err) {
     if (res.destroyed) return;
     const status = err.status || 502;
@@ -391,11 +416,51 @@ async function handleAniListRelationships(req, res, url) {
 }
 
 const routes = {
+  '/api/anime/franchise-identities': handleFranchiseProvider,
+  '/api/anime/franchise-inventory': handleFranchiseProvider,
   '/api/anime/search': handleSearch('anime'),
   '/api/tv/search': handleSearch('tv'),
   '/api/books/search': handleSearch('books'),
   '/api/games/search': handleSearch('games')
 };
+
+async function handleFranchiseProvider(req, res, url) {
+  try {
+    shikimori.requireEnabled();
+    if (url.pathname.endsWith('inventory')) {
+      return send(res, 200, { ok: true, inventory: await shikimori.inventory(url.searchParams.get('malId')) });
+    }
+    const ids = name => [...new Set((url.searchParams.get(name) || '').split(',').filter(Boolean))].sort();
+    const malIds = ids('malIds'), anilistIds = ids('anilistIds');
+    const all = [...malIds, ...anilistIds];
+    if (!all.length || all.length > 25 || !all.every(id => /^[1-9]\d{0,9}$/.test(id) && Number(id) <= 2147483647)) {
+      throw new ProviderError('Shikimori', 'Supply at most 25 exact anime IDs.', 400, 'BAD_QUERY');
+    }
+    let mappings = [];
+    const warnings = [];
+    if (anilistIds.length) {
+      const key = 'anime:mal-mapping:' + anilistIds.join(',');
+      try {
+        mappings = cache.get(key);
+        if (!mappings) {
+          if (!animeInflight.has(key)) animeInflight.set(key, callAniList(() => anilist.animeMalMappings(anilistIds))
+            .then(rows => cache.set(key, rows, config.cacheTtlMs)).finally(() => animeInflight.delete(key)));
+          mappings = await animeInflight.get(key);
+        }
+      } catch (error) {
+        if (!malIds.length) throw error;
+        mappings = [];
+        warnings.push('AniList mappings are unavailable. Only supplied MAL IDs were checked.');
+      }
+    }
+    const requested = [...new Set([...malIds, ...mappings.map(row => row.malId)])];
+    const identities = requested.length ? await shikimori.identities(requested) : [];
+    return send(res, 200, { ok: true, identities, mappings, warnings });
+  } catch (error) {
+    return sendError(res, error.status || 502, error.code || 'UPSTREAM_ERROR', error.message, error.provider,
+      error.retryAfter ? { 'Retry-After': error.retryAfter } : {});
+  }
+}
 
 function health(res) {
   send(res, 200, {

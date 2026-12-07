@@ -49,20 +49,19 @@ function normalizeRelationshipEdge(source, edge) {
   const target = edge?.node;
   const rawRelationType = String(edge?.relationType || '');
   const targetType = String(target?.type || '');
-  const sameType = source.type === targetType;
-  const crossAnimeManga = ['ANIME', 'MANGA'].includes(source.type)
-    && ['ANIME', 'MANGA'].includes(targetType) && !sameType;
+  const sameType = ['ANIME', 'MANGA'].includes(source.type) && source.type === targetType
+    && normalizedMediaType(source.type, source.format).id === normalizedMediaType(targetType, target?.format).id;
   const rules = {
     SEQUEL: { kind: 'sequel', direction: 'target-follows-source', policy: sameType ? 'automatic' : 'excluded' },
     PREQUEL: { kind: 'prequel', direction: 'target-precedes-source', policy: sameType ? 'automatic' : 'excluded' },
-    ADAPTATION: { kind: 'adaptation', direction: 'target-adapts-source', policy: crossAnimeManga ? 'automatic' : 'confirmation' },
-    SOURCE: { kind: 'source', direction: 'target-is-source-of-source', policy: crossAnimeManga ? 'automatic' : 'confirmation' },
-    PARENT: { kind: 'parent', direction: 'target-is-parent-of-source', policy: 'confirmation' },
-    SIDE_STORY: { kind: 'side-story', direction: 'target-is-side-story-of-source', policy: 'confirmation' },
+    ADAPTATION: { kind: 'adaptation', direction: 'target-adapts-source', policy: 'confirmation' },
+    SOURCE: { kind: 'source', direction: 'target-is-source-of-source', policy: 'confirmation' },
+    PARENT: { kind: 'parent', direction: 'target-is-parent-of-source', policy: sameType ? 'automatic' : 'excluded' },
+    SIDE_STORY: { kind: 'side-story', direction: 'target-is-side-story-of-source', policy: sameType ? 'automatic' : 'excluded' },
     SPIN_OFF: { kind: 'spin-off', direction: 'target-spins-off-source', policy: 'confirmation' },
     ALTERNATIVE: { kind: 'alternative', direction: 'target-is-alternative-to-source', policy: 'confirmation' },
-    SUMMARY: { kind: 'summary', direction: 'target-summarizes-source', policy: 'confirmation' },
-    COMPILATION: { kind: 'compilation', direction: 'target-compiles-source', policy: 'confirmation' },
+    SUMMARY: { kind: 'summary', direction: 'target-summarizes-source', policy: sameType ? 'automatic' : 'excluded' },
+    COMPILATION: { kind: 'compilation', direction: 'target-compiles-source', policy: sameType ? 'automatic' : 'excluded' },
     CONTAINS: { kind: 'contains', direction: 'source-contains-target', policy: 'confirmation' },
     CHARACTER: { kind: 'character', direction: 'shared-character', policy: 'excluded' },
     SAME_UNIVERSE: { kind: 'same-universe', direction: 'same-universe', policy: 'excluded' },
@@ -158,7 +157,8 @@ async function search(query, { type = 'ANIME', format = null, excludeNovel = fal
       mediaType: normalizedMediaType(m.type || 'ANIME', m.format),
       progressUnit,
       releaseStatus: m.status || 'UNKNOWN',
-      airingStatus: hasUpcomingContinuation ? 'RELEASING' : m.status || null,
+      airingStatus: m.status || null,
+      releaseObservedAt: new Date().toISOString(),
       hasUpcomingContinuation,
       startDate: m.startDate ? [m.startDate.year, m.startDate.month, m.startDate.day].filter(Boolean).join('-') : '',
       endDate: m.endDate ? [m.endDate.year, m.endDate.month, m.endDate.day].filter(Boolean).join('-') : '',
@@ -178,8 +178,20 @@ async function getRelationships(providerType, id, { timeoutMs = 4000 } = {}) {
   const media = json?.data?.Media;
   if (!media || !media.id || !media.type) throw new ProviderError('AniList', 'AniList returned no media for this ID.', 404, 'NOT_FOUND');
   const source = normalizeNode(media);
-  const edges = (media.relations?.edges || []).map(edge => normalizeRelationshipEdge(media, edge));
+  const edges = Array.isArray(media.relations?.edges)
+    ? media.relations.edges.map(edge => normalizeRelationshipEdge(media, edge)) : null;
   return { node: source, edges };
 }
 
-module.exports = { search, getRelationships, normalizeRelationshipEdge, normalizeNode, normalizedMediaType };
+async function animeMalMappings(ids) {
+  const json = await postGraphQL(`query ($ids: [Int!]!) {
+    Page(page: 1, perPage: 25) { media(id_in: $ids, type: ANIME) { id idMal type } }
+  }`, { ids: ids.map(Number) }, 4000);
+  const rows = json?.data?.Page?.media;
+  if (!Array.isArray(rows) || rows.some(row => row?.type !== 'ANIME' || !ids.includes(String(row.id)))
+    || new Set(rows.map(row => row.id)).size !== rows.length) throw new ProviderError('AniList', 'Invalid anime identity mapping.');
+  return rows.filter(row => Number.isSafeInteger(row.idMal) && row.idMal > 0)
+    .map(row => ({ anilistId: String(row.id), malId: String(row.idMal) }));
+}
+
+module.exports = { search, getRelationships, animeMalMappings, normalizeRelationshipEdge, normalizeNode, normalizedMediaType };

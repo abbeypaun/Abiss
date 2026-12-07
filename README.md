@@ -1,6 +1,6 @@
 # Abiss
 
-A personal media tracker for anime, manga, light novels, TV shows, books and games, with provider-verified franchise grouping.
+A personal media tracker for anime, manga, light novels, TV shows, books and games, with provider-verified series grouping.
 
 ## Quick start
 
@@ -74,41 +74,60 @@ Every list's Add row opens this same wizard. The destination list stays fixed if
 
 ## Your data
 
-Primary library entries stay in `mv_local_media`; custom lists and wishlists retain their existing separate local stores. A franchise parent keeps the original entry ID and storage placement. Children retain their IDs and placements, and point to a parent using a scoped reference (`scope`, `containerId`, `itemId`). Categories and custom lists are placements; each item separately stores its media type and progress unit. Child relationships never move items between lists.
+Every list can hold its own record for the same provider title. The primary library still uses `mv_local_media`, and custom lists and wishlists use their existing local stores. A series uses scoped record references (`scope`, `containerId`, `itemId`). Renaming a list leaves its identity and memberships intact.
 
-## Franchise grouping
+## Series grouping
 
-AniList is the only provider adapter currently used for automatic relationship resolution. The app allows automatic grouping only for explicitly allowlisted, directional AniList continuation and adaptation relationship types. It uses provider identities and relationship evidence; title similarity and shared-universe membership are not sufficient. Incomplete, conflicting or unsupported paths stay separate or require user confirmation. Adding a child never adds other discovered entries to the library.
+AniList supplies search, titles, covers, descriptions, counts and Item Status. With Shikimori enabled, selecting an anime verifies its AniList MAL ID against Shikimori's returned `malId`. A shared Shikimori anime franchise key can group seasons, movies, specials, remakes and alternate adaptations within the selected destination. Each saved item retains its own identity and each Series retains its internal group ID. Multiple matching parents require a choice. Add independently and manual detach preserve that choice for future additions.
 
-The parent occupies the top-level list position. Related children expand below it and remain independently editable, rated and stored in their original category/list. Searching a child's original category can show a context row pointing to its franchise parent. Episode, chapter, volume and other progress units stay in separate buckets; unknown totals remain unknown. Child ratings and the franchise-level rating are independent. Legacy personal statuses remain as stored; only canonical **In Progress** and **Completed** values take part in franchise personal-status calculations. Official franchise status (Ongoing, Upcoming, Over, Unknown) is separate and can be overridden manually.
+The backend checks up to 25 exact IDs per identity batch. Older records with a typed AniList anime ID can acquire a verified MAL mapping. The wizard checks AniList relationships after selection when the destination has relevant saved identities. Direct or bounded indirect evidence prioritizes legacy entries in that batch. A verified shared Shikimori key can still authorize a single target during a relationship outage. A verified key conflict blocks attachment, and multiple eligible anchors require a choice.
 
-Firebase synchronization continues to cover only the existing primary library. Automatic grouping is disabled for Firebase-backed libraries until group mutations can be safely synchronized as a unit. Custom-list and wishlist grouping is local-only, consistent with their existing sync behavior. Server-confirmed snapshots are required for cloud recovery; conflicts pause synchronization rather than replacing local edits. Matching cloud document writes merge fields and keep unrelated fields/documents. Cloud restore and live account behavior have not been verified against a Firebase emulator or a production account.
+**Add without grouping** saves this addition and allows later additions to match it. **Add independently** records a lasting separation preference. The browser uses its existing Web Lock and operation journal for local Series writes. See the [verification results and Firebase-to-Supabase migration boundary](GROUPING-VERIFICATION.md).
+
+Shikimori is opt-in while application registration is pending. For permanent operation, register ABISS when the account is eligible, set `SHIKIMORI_USER_AGENT` to the registered application name and set `SHIKIMORI_ENABLED=true`. Public metadata uses anonymous GraphQL POST requests to `SHIKIMORI_API_URL`, which defaults to `https://shikimori.io/api/graphql`. The process serializes requests, spaces starts by 800 ms and honors Retry-After and failure backoff. Run a single backend instance per rate-limit budget. [Shikimori API requirements](https://shikimori.io/api/doc) · [GraphQL reference](https://shikimori.io/api/doc/graphql)
+
+Each series occupies one top-level position. Expanded members keep their own progress, ratings and Item Status. Completion Status uses saved progress and totals and is read-only. Verified unreleased members with zero progress are excluded from the Series completion calculation. The aggregate still reports saved progress and separates incompatible units.
+
+Series refresh calls `GET /api/anime/franchise-inventory?malId=…`. The backend retrieves up to 12 pages of 50 entries in ID order, checks the franchise on each row, and verifies the requested root in the result. A short final page establishes provider coverage. An empty inventory, duplicate, missing root, failed page or page limit cannot establish Over.
+
+Series Status covers the provider's anime franchise, which can include independent storylines. Commercials, promotional videos and music are excluded. Releasing or announced TV anime counts directly. Movies, OVA, ONA, specials and unknown formats can establish Ongoing through a verified prequel or sequel relationship to another non-promotional anime in the inventory. Unclassified active productions leave the check inconclusive. A complete inventory with every applicable production released supports Over. A verified positive can establish Ongoing on a partial inventory. Up to two direct AniList checks supplement terminal or inconclusive Shikimori evidence, including sequels without a MAL ID. Applicable AniList continuation proof takes precedence over an all-released inventory. Without a verified franchise key, the bounded AniList continuation check remains available. Manual Series Status takes precedence over both providers.
+
+Abiss checks for competing saved anchors in the selected destination. When more than one matches, choose an existing anchor or add independently. This choice only places the new item. Add revalidates a grouping decision after 30 seconds or after a relevant list change.
+
+Identity and AniList relationship transport caches last 30 seconds. Complete inventories share the backend transport cache across lists (10 minutes by default). Verified identity metadata is normally rechecked after a day. `RELEASE_EVIDENCE_HOURS` controls Series refresh eligibility (default 24, range 1–168). Last applicable verified Series Status survives reloads, temporary outages and inconclusive refreshes. The editor shows verification and refresh details. Every 12 seconds the visible page can start one refresh. An eligible on-screen Series showing Unknown in Automatic mode gets priority, including while collapsed. Other rows take turns in display order. Failed Series refreshes become eligible again after five minutes, subject to provider backoff. Timestamped Item Status retains its own existing freshness rules.
+
+Use the cover to change or restore artwork. The series trash button offers ungrouping or deletion, with a record count before you confirm. Series-wide actions are blocked while a historical member is still linked from another list.
+
+**Expand list** opens the full list with its own search, filters and scroll area. Its edits use the same records as the ten-item preview.
+
+Firebase synchronization still covers the primary library. Automatic grouping is available in Local Mode. Server-confirmed snapshots are required for cloud recovery, and conflicting snapshots pause synchronization. Existing cloud writes continue to merge fields. Live Firebase recovery requires separate verification.
 
 ## Backup, restore and recovery
 
-**Export JSON / Import JSON** keeps the legacy primary-library-only JSON array format. Older imports without franchise metadata preserve current grouping; invalid references or ambiguous identities are rejected before writes.
+**Export JSON / Import JSON** keeps the legacy primary-library-only JSON array format. Older imports without series metadata preserve current grouping; invalid references or ambiguous identities are rejected before writes.
 
 **Full Recovery Backup / Restore Recovery** uses a separate versioned format. Local-only backups are explicitly labeled. Firebase data is included only from a server-confirmed snapshot. Restores validate the app/account and all required storage keys, merge matching cloud document fields, preserve unrelated cloud documents and do not delete cloud records. Local data is written only after cloud restore succeeds. Recovery operations are blocked while an operation journal is unresolved.
 
-Franchise-changing local writes use an operation journal and same-origin Web Lock coordination. Interrupted operations are reconciled on app startup. If recovery reports a conflict or a rollback failure, keep the backup and resolve the journal before retrying edits.
+Series-changing local writes use an operation journal and same-origin Web Lock coordination. Interrupted operations are reconciled on app startup. If recovery reports a conflict or a rollback failure, keep the backup and resolve the journal before retrying edits.
 
 ## Tests
 
 ```bash
 npm test                    # complete Node regression suite; upstream providers are mocked
-python tests/browser_v3.py   # disposable Chromium regression flow; needs Python, Playwright and Chromium
+npm run test:browser         # disposable Chromium profile; set ABISS_BROWSER_PATH to a Chromium executable when needed
 ```
 
 ## Known limitations
 
-- Anime, Manga and Light Novel search use AniList exclusively. Live AniList search results depend on upstream availability; missing chapter, volume, episode counts and runtimes remain unknown.
+- Anime, Manga and Light Novel search use AniList exclusively. Live AniList search results depend on upstream availability; missing chapter, volume, final episode counts and runtimes remain unknown.
+- When Shikimori is enabled, its separately reported aired episode count supplies the displayed episode denominator only when the final anime episode total is unknown. Aired counts never change saved totals or completion; Series summaries mark them as lower bounds.
 - TheTVDB was not integrated because paid/licensing and account requirements need explicit approval and subscription confirmation.
-- Kitsu was not integrated; AniList is the sole anime metadata provider.
-- The Node suite stubs upstream APIs for repeatability. `SEARCH_DIAGNOSTICS=false` disables provider/cache timing logs. Browser testing requires Python with `playwright` installed and an available Chromium build; the current environment lacks Python, so the checked-in Python browser script could not be run here.
+- AniList supplies displayed anime metadata. Shikimori supplies optional franchise identity and lifecycle evidence.
+- The Node suite stubs upstream APIs for repeatability. `SEARCH_DIAGNOSTICS=false` disables provider timing and cache logs.
 - Firebase grouping remains intentionally disabled. Live Firebase recovery and restore were not verified in this environment.
+- Aired-count refresh for existing Firebase-backed anime remains subject to the existing Local Mode metadata-write guard; Firebase synchronization was not changed.
 - Custom-list and wishlist entries use their existing local-only persistence and are not added to Firebase synchronization.
-- Legacy personal status strings are preserved and are not automatically converted; legacy-only entries do not participate in canonical franchise personal-status calculations until a user chooses In Progress or Completed.
-- The old Edit modal and the other dashboard features are unchanged in this pass.
+- Inspect a flagged progress value in its row or item editor. An inconsistent saved value stays available for correction.
 - TMDB and TVMaze metadata is fetched independently, compared, and exposed with source-specific values.
 
 ## Changelog: v1.4

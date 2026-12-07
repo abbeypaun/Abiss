@@ -6,7 +6,7 @@
   "main": "server/index.js",
   "scripts": {
     "start": "node server/index.js",
-    "test": "node --test backend.test.js franchise-commit.test.mjs franchise-model.test.mjs franchise-resolver.test.mjs franchise-stats.test.mjs legacy-import.test.mjs recovery-backup.test.mjs",
+    "test": "node --test backend.test.js franchise-commit.test.mjs franchise-model.test.mjs franchise-resolver.test.mjs franchise-stats.test.mjs hybrid-franchise.test.mjs legacy-import.test.mjs recovery-backup.test.mjs",
     "test:browser": "node tests/browser_phase6.cjs"
   },
   "devDependencies": {

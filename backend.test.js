@@ -107,6 +107,8 @@ test('TV details use last aired episode runtime when no standard runtime is retu
     total: 26,
     epLength: 47,
     airingStatus: null,
+    releaseStatus: null,
+    releaseObservedAt: null,
     hasUpcomingContinuation: false
   });
 });
@@ -115,10 +117,12 @@ test('TVMaze details return show runtime for a selected show', async () => {
   const m = freshModules({ TMDB_READ_ACCESS_TOKEN: '', TMDB_API_KEY: '' });
   stubFetch(() => ({ body: { id: 5, averageRuntime: 43, runtime: 45, status: 'Running' } }));
   const details = await m.index.runDetails('tv', 'TVMaze', '5');
-  assert.deepEqual(details, { total: null, epLength: 43, airingStatus: 'Running' });
+  const { releaseObservedAt, ...fields } = details;
+  assert.ok(Number.isFinite(Date.parse(releaseObservedAt)));
+  assert.deepEqual(fields, { total: null, epLength: 43, airingStatus: 'Running', releaseStatus: 'Running' });
 });
 
-test('TMDB upcoming episodes override ended status in details', async () => {
+test('TMDB keeps lifecycle and upcoming hints independent in details', async () => {
   const m = freshModules({ TMDB_READ_ACCESS_TOKEN: 'readtok', TMDB_API_KEY: '' });
   stubFetch(() => ({ body: {
     status: 'Ended',
@@ -127,7 +131,8 @@ test('TMDB upcoming episodes override ended status in details', async () => {
     number_of_episodes: 26
   } }));
   const details = await m.index.runDetails('tv', 'TMDB', '123');
-  assert.equal(details.airingStatus, 'Returning Series');
+  assert.equal(details.airingStatus, 'Ended');
+  assert.equal(details.releaseStatus, 'Ended');
   assert.equal(details.hasUpcomingContinuation, true);
 });
 
@@ -191,7 +196,9 @@ test('Anime search uses only AniList and caches its successful results', async (
   assert.equal(payload.results[0].releaseStatus, 'FINISHED');
   assert.equal(payload.results[0].providerMetadata[0].providerType, 'ANIME');
   assert.deepEqual(payload.results[0].providerIds, { anilist: '1', mal: '11' });
-  assert.equal(payload.results[0].airingStatus, 'RELEASING');
+  assert.equal(payload.results[0].airingStatus, 'FINISHED');
+  assert.equal(payload.results[0].releaseObservedAt, cachedPayload.results[0].releaseObservedAt);
+  assert.equal(payload.results[0].releaseObservedAt, payload.results[0].providerMetadata[0].releaseObservedAt);
   assert.equal(payload.results[0].hasUpcomingContinuation, true);
   assert.equal(cachedPayload.cached, true);
   assert.equal(calls.length, 1);
@@ -255,6 +262,29 @@ test('AniList rejects unsupported search types', async () => {
   await assert.rejects(m.index.runChain('anime', 'invalid type', 'BOOK'), /Unsupported AniList search type/);
 });
 
+test('Shikimori reads aired episodes separately from the final episode total', async () => {
+  const previousEnabled = process.env.SHIKIMORI_ENABLED;
+  freshModules({ SHIKIMORI_ENABLED: 'true' });
+  try {
+    const shikimori = require('./server/providers/shikimori');
+    let query;
+    stubFetch((_url, options) => {
+      query = JSON.parse(options.body).query;
+      return { body: { data: { animes: [
+        { id: '21', malId: '21', episodes: 0, episodesAired: 1180, status: 'ongoing' },
+        { id: '22', malId: '22', episodes: 12, episodesAired: 0, status: 'released' }
+      ] } } };
+    });
+    const identities = await shikimori.identities(['21', '22']);
+    assert.match(query, /\bepisodesAired\b/);
+    assert.deepEqual(identities.map(({ episodes, airedEpisodeCount }) => [episodes, airedEpisodeCount]),
+      [[null, 1180], [12, null]]);
+  } finally {
+    if (previousEnabled === undefined) delete process.env.SHIKIMORI_ENABLED;
+    else process.env.SHIKIMORI_ENABLED = previousEnabled;
+  }
+});
+
 test('AniList search route accepts only the configured manga and novel filters', async () => {
   const m = freshModules({});
   const bodies = [];
@@ -300,6 +330,19 @@ test('AniList relationship adapter preserves IDs, endpoint metadata, edge direct
   assert.equal(result.edges[0].targetNode.format, 'MOVIE');
   assert.equal(result.edges[0].targetNode.releaseStatus, 'NOT_YET_RELEASED');
   assert.deepEqual(result.edges[0].provenance, { provider: 'anilist', sourceId: '101', targetId: '202' });
+});
+
+test('AniList distinguishes missing relationship metadata from an observed empty list', async () => {
+  const m = freshModules({});
+  let relations;
+  stubFetch(() => ({ body: { data: { Media: { id: 61, type: 'ANIME', format: 'TV', status: 'FINISHED', relations } } } }));
+  const incomplete = await m.index.runAniListRelationshipGraph('ANIME', '61', { continuationOnly: true });
+  assert.equal(incomplete.complete, false);
+  assert.equal(incomplete.issues[0].code, 'node-fetch-failed');
+  const item = await m.index.runAniListRelationshipGraph('ANIME', '61', { directOnly: true });
+  assert.equal(item.observations['anilist:ANIME:61'].releaseStatus, 'FINISHED');
+  relations = { edges: [] };
+  assert.deepEqual((await m.anilist.getRelationships('ANIME', '61')).edges, []);
 });
 
 test('AniList Light Novel identity uses provider type and format, not a category label', async () => {
@@ -361,8 +404,40 @@ test('relationship API exposes server module and rate-limit Retry-After without 
     assert.equal(response.status, 429);
     assert.equal(response.headers.get('retry-after'), '35');
     assert.equal((await response.json()).error.code, 'RATE_LIMITED');
-    assert.equal(calls, 1, '429 is surfaced without automatic retries');
+    assert.equal((await realFetch(`${base}/api/anime/relationships?type=ANIME&id=10`)).status, 429);
+    assert.equal((await realFetch(`${base}/api/anime/search?q=Naruto`)).status, 429);
+    assert.equal(calls, 1, 'Retry-After suppresses additional upstream requests');
   } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('continuation scope preserves verified partial data and forwards Retry-After', async () => {
+  const m = freshModules({ RELEASE_EVIDENCE_HOURS: '12' });
+  stubFetch((_url, options) => {
+    const { id } = JSON.parse(options.body).variables;
+    if (id !== 81) return { status: 429, headers: { 'Retry-After': '50' }, body: {} };
+    const successor = { id: 82, type: 'ANIME', format: 'TV', status: 'NOT_YET_RELEASED' };
+    return { body: { data: { Media: { id, type: 'ANIME', format: 'TV', status: 'FINISHED',
+      relations: { edges: [{ relationType: 'SEQUEL', node: successor }] } } } } };
+  });
+  const server = m.index.server;
+  const { buildFranchiseContinuationProof, validateFranchiseContinuationProof } = await import('./franchise-model.mjs');
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const response = await realFetch('http://127.0.0.1:' + server.address().port + '/api/anime/relationships?type=ANIME&id=81&scope=continuation');
+    const { graph } = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('retry-after'), '50');
+    assert.equal(graph.complete, false);
+    assert.equal(graph.issues[0].code, 'rate-limited');
+    const proof = buildFranchiseContinuationProof(graph, [graph.root]);
+    assert.equal(proof.active.providerId, '82');
+    const observed = Date.parse(proof.observedAt);
+    assert.equal(validateFranchiseContinuationProof(proof, [graph.root], observed + 11 * 3600000).fresh, true);
+    assert.equal(validateFranchiseContinuationProof(proof, [graph.root], observed + 12 * 3600000).fresh, false);
+  } finally {
+    delete process.env.RELEASE_EVIDENCE_HOURS;
     await new Promise(resolve => server.close(resolve));
   }
 });
@@ -411,7 +486,7 @@ test('unknown totals stay in progress, while sticky overrides require explicit r
   const status = await import('./status-automation.mjs');
   const item = {
     current: 0,
-    total: 0,
+    total: null,
     status: 'Dropped',
     seriesStatus: 'not_finished',
     statusAutomation: { overrides: { status: true, seriesStatus: true, airingStatus: true } }
@@ -430,12 +505,39 @@ test('unknown totals stay in progress, while sticky overrides require explicit r
   assert.equal(item.status, 'Dropped');
 });
 
+test('completion validates numeric totals and preserves stored over-limit progress', async () => {
+  const { applyProgressStatus, deriveCompletionStatus, progressIssue } = await import('./status-automation.mjs');
+  for (const [current, expected] of [[0, 'In Progress'], [6, 'In Progress'], [12, 'Completed']]) {
+    assert.equal(deriveCompletionStatus({ current, total: 12 }), expected);
+  }
+  assert.equal(deriveCompletionStatus({ current: 0, total: 0 }), 'Completed');
+  assert.equal(deriveCompletionStatus({ current: 0, total: null }), 'In Progress');
+  const legacy = { current: 15, total: 12, status: 'Completed' };
+  assert.match(progressIssue(legacy), /cannot exceed/);
+  applyProgressStatus(legacy);
+  assert.equal(legacy.current, 15);
+  assert.equal(deriveCompletionStatus(legacy), 'In Progress');
+});
+
+test('known progress supersedes historical completion overrides without rewriting them', async () => {
+  const { deriveCompletionStatus, effectiveSeriesStatus, normalizeAiringStatus } = await import('./status-automation.mjs');
+  const overrides = { status: true, seriesStatus: true };
+  const edited = { current: 10, total: 12, status: 'Completed', seriesStatus: 'finished', statusAutomation: { overrides } };
+  assert.equal(deriveCompletionStatus(edited), 'In Progress');
+  assert.equal(deriveCompletionStatus({ ...edited, current: 12, status: 'In Progress', seriesStatus: 'not_finished' }), 'Completed');
+  assert.equal(deriveCompletionStatus({ ...edited, total: null }), 'Completed');
+  assert.deepEqual(edited.statusAutomation.overrides, { status: true, seriesStatus: true });
+  assert.equal(normalizeAiringStatus('NOT_YET_RELEASED'), 'upcoming');
+  for (const value of ['Ongoing', 'Upcoming', 'NOT_YET_RELEASED']) assert.equal(effectiveSeriesStatus(value), 'Ongoing');
+  assert.equal(effectiveSeriesStatus('Over'), 'Over');
+  assert.equal(effectiveSeriesStatus('Unknown'), 'Unknown');
+});
+
 test('airing automation maps known states and preserves saved values when metadata is missing', async () => {
   const status = await import('./status-automation.mjs');
   assert.equal(status.normalizeAiringStatus('FINISHED'), 'over');
-  assert.equal(status.normalizeAiringStatus('NOT_YET_RELEASED'), 'ongoing');
+  assert.equal(status.normalizeAiringStatus('NOT_YET_RELEASED'), 'upcoming');
   assert.equal(status.normalizeAiringStatus(''), null);
-  assert.equal(status.normalizeAiringStatus('FINISHED', true), 'ongoing');
 
   const item = { airingStatus: 'over' };
   assert.equal(status.applyAiringMetadata(item, null), null);
@@ -501,7 +603,7 @@ test('Google Books maps volumes and reports fallback when empty', async () => {
   const b = payload.results[0];
   assert.equal(b.title, 'The Hobbit: There and Back Again');
   assert.equal(b.total, 366);
-  assert.equal(b.epLength, 2);
+  assert.equal(b.epLength, null);
   assert.equal(b.image, 'https://books/full-cover.jpg');
   assert.equal(b.isbn, '9780007525492');
   assert.equal(b.year, '2007');

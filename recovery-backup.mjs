@@ -75,7 +75,7 @@ export function assessFirebaseSnapshotReplacement(localItems, rawCloudRecords, u
         catch { return { safe: false, reason: 'A server record could not be normalized safely.' }; }
         if (!isRecord(cloud)) return { safe: false, reason: 'A server record could not be normalized safely.' };
         if (JSON.stringify(item.franchise ?? null) !== JSON.stringify(cloud.franchise ?? null)) {
-            return { safe: false, reason: 'Local and cloud franchise membership differs.' };
+            return { safe: false, reason: 'Local and cloud series membership differs.' };
         }
         const localUpdatedAt = Number(item.updatedAt), cloudUpdatedAt = Number(cloud.updatedAt);
         if (Number.isFinite(localUpdatedAt) && Number.isFinite(cloudUpdatedAt) && cloudUpdatedAt > localUpdatedAt) continue;
@@ -99,7 +99,7 @@ export function assessFirebaseSnapshotReplacement(localItems, rawCloudRecords, u
 
 export function createRecoveryBackup({ localState, appId, firebase, exportedAt = new Date().toISOString() }) {
     if (localState?.[FRANCHISE_JOURNAL_KEY] != null) {
-        throw new Error('A franchise operation is unresolved; finish recovery before creating a recovery backup.');
+        throw new Error('A series operation is unresolved; finish recovery before creating a recovery backup.');
     }
     const state = { ...localState };
     return {
@@ -147,7 +147,7 @@ function validateLocalState(state) {
         }
     }
     if (state[FRANCHISE_JOURNAL_KEY] != null) {
-        throw new Error('A recovery backup cannot contain a pending franchise operation.');
+        throw new Error('A recovery backup cannot contain a pending series operation.');
     }
 
     const media = parseStore(state, 'mv_local_media');
@@ -302,7 +302,7 @@ export async function restoreRecoveryBackup(backup, {
     writeItem = null
 } = {}) {
     if (storage?.getItem(FRANCHISE_JOURNAL_KEY) != null) {
-        throw new Error('A franchise operation needs recovery first; no backup data was restored.');
+        throw new Error('A series operation needs recovery first; no backup data was restored.');
     }
     validateRecoveryBackup(backup, { appId });
     if (backup.firebase.status === 'included') {

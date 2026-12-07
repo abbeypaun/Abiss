@@ -44,7 +44,9 @@ async function details(id) {
   return {
     total: episodes.total,
     epLength: episodes.epLength,
-    airingStatus: hasUpcomingContinuation ? 'Returning Series' : detail.status || null,
+    releaseStatus: detail.status || null,
+    releaseObservedAt: detail.status ? new Date().toISOString() : null,
+    airingStatus: detail.status || null,
     hasUpcomingContinuation
   };
 }
@@ -87,7 +89,9 @@ async function search(query) {
       total: episodes.total,
       epLength: episodes.epLength,
       seriesStatus: detail.status === 'Ended' || detail.status === 'Canceled' ? 'finished' : 'ongoing',
-      airingStatus: hasUpcomingContinuation ? 'Returning Series' : detail.status || null,
+      releaseStatus: detail.status || null,
+      releaseObservedAt: detail.status ? new Date().toISOString() : null,
+      airingStatus: detail.status || null,
       hasUpcomingContinuation,
       seasonCount: episodes.seasonCount,
       seasons: episodes.regularSeasons.map(s => ({ seasonNumber: s.season_number, episodeCount: s.episode_count || null, name: s.name || '', episodeInfo: null })),

@@ -1,11 +1,13 @@
 # Browser test for v1.2 changes. Run from project root: python3 tests/browser_v3.py
 # Needs Playwright + Chromium (set CHROME_PATH if needed). External CDNs/APIs are stubbed.
-import json, os, subprocess, sys, time
+import json, os, subprocess, sys, tempfile, time
+from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 
 PORT = 3941
 BASE = f"http://localhost:{PORT}/"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ARTIFACT_DIR = Path(tempfile.mkdtemp(prefix='abiss-browser-v3-'))
 results = []
 
 def check(name, cond, detail=""):
@@ -64,7 +66,7 @@ def card_css(page):
         return out.join(' | ')}""")
 
 srv = subprocess.Popen(["node", "server/index.js"], cwd=ROOT,
-                       env=dict(os.environ, PORT=str(PORT), TWITCH_CLIENT_ID="", TWITCH_CLIENT_SECRET="", TMDB_READ_ACCESS_TOKEN="", TMDB_API_KEY=""),
+                       env={**{k: os.environ[k] for k in ("PATH", "SystemRoot") if k in os.environ}, "PORT": str(PORT), "NODE_ENV": "test"},
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 time.sleep(1.2)
 
@@ -87,8 +89,8 @@ try:
         # ---- 4/5. Covers & numbering & drag handles
         rows = page.locator("[draggable=true]")
         check("rows are draggable", rows.count() >= 2, str(rows.count()))
-        check("numbering shows 1. and 2.", page.locator("text=1.").count() >= 1 and page.locator("text=2.").count() >= 1)
-        check("no row covers (removed by request)", page.locator("img[src='https://img.test/ds1.png']").count() == 0)
+        check("numbering shows 1 and 2", page.locator("#keep-card-cat-Anime .media-list-row-index").all_text_contents() == ["1", "2"])
+        check("row shows its cover", page.locator("#keep-card-cat-Anime .media-row-cover img[src='https://img.test/ds1.png']").count() == 1)
 
         # ---- 2. Manual row has no rating/status controls
         check("manual row has no rating select", page.locator("#keep-card-cat-Anime form select").count() == 0)
@@ -112,9 +114,10 @@ try:
         page.wait_for_timeout(300)
         check("Books total = 4h 30m (explicit entry)", card_time() == "4h 30m", card_time())
         check("Books label shows category", "Book" in page.locator("#quick-time-label").text_content())
-        page.locator("input[id^='time-h-'][id$='b1']").fill("2")
-        page.locator("input[id^='time-m-'][id$='b1']").fill("15")
-        page.locator("input[id^='time-m-'][id$='b1']").press("Tab")
+        book = page.locator("#keep-card-cat-Book")
+        book.get_by_role("button", name="Edit The Hobbit", exact=True).click()
+        page.locator("#form-time-spent").fill("135")
+        page.locator("#media-form button[type=submit]").click()
         page.wait_for_timeout(200)
         check("Books time edit updates card (2h 15m)", card_time() == "2h 15m", card_time())
 
@@ -129,7 +132,6 @@ try:
         check("Anime total unchanged after switching (5h 47m)", card_time() == "5h 47m", card_time())
 
         # ---- 4. Background default: first item cover
-        layer_sel = "[id^='bg-blur-'][id*='Anime']"
         check("default background is themed (no wallpaper)", "ds1" not in card_css(page))
 
         # "Use current cover" saves a static snapshot of the first cover
@@ -140,12 +142,12 @@ try:
         # Reorder: drag item 2 onto item 1; the saved snapshot must NOT change
         page.evaluate("""() => {
             const dt = { setData(){}, getData(){return ''}, effectAllowed:'move' };
-            window.handleKeepDragStart({ dataTransfer: dt }, 'a2');
-            window.handleKeepDrop({ preventDefault(){}, dataTransfer: dt }, 'a1', 'Anime');
+            window.handleListDragStart({ dataTransfer: dt }, 'category', 'Anime', 'a2');
+            window.handleListDrop({ preventDefault(){}, dataTransfer: dt }, 'category', 'Anime', 'a1');
         }""")
         page.wait_for_timeout(300)
         check("snapshot cover stays after reorder", "ds1.png" in card_css(page) and "ds2.png" not in card_css(page))
-        check("numbering still 1. and 2. after reorder", page.locator("text=1.").count() >= 1)
+        check("numbering updates after reorder", page.locator("[data-item-id='a2'] .media-list-row-index").inner_text() == "1")
         page.locator("button:has-text('Done')").first.click(); page.wait_for_timeout(150)
 
         # ---- Option 1: custom color with HEX
@@ -202,9 +204,9 @@ try:
         page.click("#add-wizard button[aria-label='Close']")
 
         check("no JavaScript page errors during flow", not errors, "; ".join(errors)[:400])
-        page.screenshot(path="/tmp/abiss-test/v3_anime.png")
+        page.screenshot(path=str(ARTIFACT_DIR / "v3_anime.png"))
         page.click("#cat-Book"); page.wait_for_timeout(300)
-        page.screenshot(path="/tmp/abiss-test/v3_book.png")
+        page.screenshot(path=str(ARTIFACT_DIR / "v3_book.png"))
         browser.close()
 except Exception as e:
     print("HARNESS ERROR:", repr(e)[:400])

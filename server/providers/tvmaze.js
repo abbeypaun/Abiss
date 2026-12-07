@@ -7,6 +7,8 @@ async function details(id) {
   return {
     total: null,
     epLength: Number.isFinite(runtime) && runtime > 0 ? runtime : null,
+    releaseStatus: show.status || null,
+    releaseObservedAt: new Date().toISOString(),
     airingStatus: show.status || null
   };
 }
@@ -14,6 +16,7 @@ async function details(id) {
 async function search(query) {
   const json = await request('TVMaze', `https://api.tvmaze.com/search/shows?q=${encodeURIComponent(query)}`);
   const entries = (Array.isArray(json) ? json : []).slice(0, 8);
+  const releaseObservedAt = new Date().toISOString();
   return Promise.all(entries.map(async ({ show }) => {
     let episodes = [];
     try {
@@ -42,6 +45,8 @@ async function search(query) {
       total: regular.length || null,
       epLength: show.averageRuntime || show.runtime || null,
       seriesStatus: show.status === 'Ended' ? 'finished' : 'ongoing',
+      releaseStatus: show.status || null,
+      releaseObservedAt,
       airingStatus: show.status || null,
       seasonCount: seasons.length || null,
       seasons,

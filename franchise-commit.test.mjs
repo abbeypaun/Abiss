@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   FRANCHISE_JOURNAL_KEY, commitLocalFranchiseAdd, commitLocalFranchiseUngroup,
-  commitLocalStoreTransaction, recoverLocalFranchiseJournal, validateFranchiseJournal
+  commitLocalSeriesRemoval, commitLocalStoreTransaction, getSeriesRemovalSelection, recoverLocalFranchiseJournal, saveAnimeIdentities, validateFranchiseJournal
 } from './franchise-commit.mjs';
-import { buildFranchiseReleaseEvidence, createEntryRef } from './franchise-model.mjs';
+import { buildFranchiseReleaseEvidence, createEntryRef, listIdentity } from './franchise-model.mjs';
 
 class MemoryStorage {
   data = new Map();
@@ -38,6 +38,84 @@ const child = (scope = 'library', containerId = 'primary') => ({
   entry: { id: 's2', title: 'Season 2', category: scope === 'library' ? 'Anime' : 'Manga', rating: 9, current: 0, total: null, status: 'In Progress', provider: 'AniList', externalId: '2', providerType: 'ANIME', providerIds: { anilist: '2' } }
 });
 const evidence = { kind: 'continuation', confidence: 'provider-verified', evidence: [{ provider: 'anilist', sourceId: '2', targetId: '1', relationType: 'PREQUEL', relationVersion: 3, direction: 'target-precedes-source', policy: 'automatic' }] };
+
+test('aired-count enrichment preserves a fresh conflicting franchise identity', async () => {
+  const storage = makeStorage();
+  const observedAt = new Date(Date.now() - 1000).toISOString();
+  const entry = {
+    id: 'fresh', title: 'Fresh identity', category: 'Anime', provider: 'AniList', providerType: 'ANIME',
+    externalId: '7338', providerIds: { anilist: '7338', mal: '7338' }, mediaType: { id: 'anime' },
+    shikimoriIdentity: { provider: 'shikimori', mediaType: 'anime', providerId: '7338', malId: '7338',
+      anilistId: '7338', franchiseKey: 'different', observedAt }
+  };
+  storage.setItem('mv_local_media', JSON.stringify([entry]));
+  const ref = createEntryRef('library', 'primary', entry.id);
+  const airedEpisodeObservedAt = new Date().toISOString();
+  const [saved] = await saveAnimeIdentities({
+    storage, appId: 'abiss-test', withLock: operation => operation(),
+    updates: [{
+      ref, destination: listIdentity(ref, entry), preserveIdentity: true, airedEpisodeObservedAt,
+      identity: { provider: 'shikimori', mediaType: 'anime', providerId: '7338', malId: '7338',
+        anilistId: '7338', franchiseKey: 'darker_than_black', airedEpisodeCount: 1180,
+        observedAt: airedEpisodeObservedAt }
+    }]
+  });
+  const [updated] = JSON.parse(storage.getItem('mv_local_media'));
+  assert.equal(updated.shikimoriIdentity.franchiseKey, 'different');
+  assert.equal(updated.shikimoriIdentity.observedAt, observedAt);
+  assert.equal(updated.airedEpisodeCount, 1180);
+  assert.equal(updated.airedEpisodeObservedAt, airedEpisodeObservedAt);
+  assert.equal(saved.identity.franchiseKey, 'different');
+});
+
+test('whole-series changes preserve independent copies and use the store journal', async () => {
+  for (const action of ['ungroup', 'delete']) {
+    const storage = makeStorage();
+    await commitLocalFranchiseAdd({ storage, appId: 'abiss-test', parentRef, child: child(), groupId: 'g', evidence, candidate });
+    const store = 'mv_local_media';
+    const records = JSON.parse(storage.getItem(store));
+    const other = { ...child().entry, id: 'other', targetListId: 'Another Anime List', review: 'keep' };
+    storage.setItem(store, JSON.stringify([...records, other]));
+    const destination = JSON.stringify(['category', 'Anime']);
+    const selection = getSeriesRemovalSelection([{ scope: 'library', containerId: 'primary', items: [...records, other] }], parentRef, destination);
+    const args = { storage, appId: 'abiss-test', parentRef, destination, selection, action, withLock: run => run() };
+    await assert.rejects(commitLocalSeriesRemoval({ ...args, selection: { ...selection, refs: [parentRef] } }), /membership changed/);
+    storage.failAfterWriteKey = store;
+    storage.failAfterWriteOnce = true;
+    await assert.rejects(commitLocalSeriesRemoval(args), /failed after writing/);
+    assert.deepEqual(JSON.parse(storage.getItem(store)), [...records, other]);
+    assert.equal(storage.getItem(FRANCHISE_JOURNAL_KEY), null);
+    assert.equal(await commitLocalSeriesRemoval(args), 2);
+    const standalone = records.map(({ franchise, ...item }) => ({ ...item, groupingIndependent: true }));
+    assert.deepEqual(JSON.parse(storage.getItem(store)), action === 'delete' ? [other] : [...standalone, other]);
+  }
+});
+
+test('historical cross-list links block whole-series changes and detach only in the child’s list', async () => {
+  const storage = makeStorage();
+  const library = JSON.parse(storage.getItem('mv_local_media'));
+  library[0].franchise = { role: 'parent', groupId: 'g', promotedFromStandalone: true };
+  storage.setItem('mv_local_media', JSON.stringify(library));
+  const childRef = createEntryRef('wishlist', 'Manga', 's2');
+  const foreign = { ...child('wishlist', 'Manga').entry, franchise: { role: 'child', groupId: 'g', parentRef } };
+  storage.setItem('mv_wishlist_store', JSON.stringify({ Manga: { items: [foreign] } }));
+  const destination = JSON.stringify(['category', 'Anime']);
+  const selection = getSeriesRemovalSelection([
+    { scope: 'library', containerId: 'primary', items: library },
+    { scope: 'wishlist', containerId: 'Manga', items: [foreign] }
+  ], parentRef, destination);
+  assert.equal(selection.crossListCount, 1);
+  for (const action of ['ungroup', 'delete']) {
+    const before = [...storage.data];
+    await assert.rejects(commitLocalSeriesRemoval({
+      storage, appId: 'abiss-test', parentRef, destination, selection, action, withLock: run => run()
+    }), /linked members/);
+    assert.deepEqual([...storage.data], before);
+  }
+  await commitLocalFranchiseUngroup({ storage, appId: 'abiss-test', childRef });
+  assert.deepEqual(JSON.parse(storage.getItem('mv_local_media')), library);
+  assert.equal(JSON.parse(storage.getItem('mv_wishlist_store')).Manga.items[0].franchise, undefined);
+});
 
 function releaseEvidence(rootId = '2', observedAt = Date.now() - 1000) {
   const root = { provider: 'anilist', providerType: 'ANIME', providerId: rootId };
@@ -169,7 +247,7 @@ test('adding a child without a complete release snapshot preserves existing evid
   assert.deepEqual(JSON.parse(storage.getItem('mv_local_media'))[0].franchise.releaseEvidence, firstEvidence);
 });
 
-test('local cross-store Add works without moving either entry', async () => {
+test('cross-store and cross-category grouping are rejected before writing', async () => {
   const storage = makeStorage();
   const localCandidate = {
     ref: createEntryRef('custom', 'custom-a', 'm1'), matchedRefs: [createEntryRef('custom', 'custom-a', 'm1')],
@@ -177,9 +255,12 @@ test('local cross-store Add works without moving either entry', async () => {
   };
   storage.setItem('mv_user_custom_lists', JSON.stringify([{ id: 'custom-a', title: 'Manga', category: 'Manga', items: [{ id: 'm1', title: 'Manga 1', providerIds: { anilist: '1' } }] }]));
   const ref = localCandidate.ref;
-  await commitLocalFranchiseAdd({ storage, appId: 'abiss-test', parentRef: ref, child: child('wishlist', 'Manga'), groupId: 'cross-store', evidence, candidate: localCandidate });
-  assert.equal(JSON.parse(storage.getItem('mv_user_custom_lists'))[0].items[0].id, 'm1');
-  assert.equal(JSON.parse(storage.getItem('mv_wishlist_store')).Manga.items[0].franchise.parentRef.scope, 'custom');
+  const before = [...storage.data];
+  await assert.rejects(commitLocalFranchiseAdd({ storage, appId: 'abiss-test', parentRef: ref, child: child('wishlist', 'Manga'), groupId: 'cross-store', evidence, candidate: localCandidate }), /same list/);
+  const otherCategory = child();
+  otherCategory.entry.targetListId = 'Manga';
+  await assert.rejects(commitLocalFranchiseAdd({ storage, appId: 'abiss-test', parentRef, child: otherCategory, groupId: 'cross-category', evidence, candidate }), /same list/);
+  assert.deepEqual([...storage.data], before);
 });
 
 test('a later child joins the existing parent and keeps the original franchise ID', async () => {
@@ -198,6 +279,23 @@ test('a later child joins the existing parent and keeps the original franchise I
   assert.equal(items[0].franchise.groupId, 'stable-group');
   assert.equal(items[1].franchise.groupId, 'stable-group');
   assert.equal(items[2].franchise.parentRef.itemId, 's1');
+});
+
+test('a newly conflicting franchise key or explicit separation blocks an earlier AniList candidate inside the transaction', async () => {
+  const identity = (id, franchiseKey) => ({ provider: 'shikimori', mediaType: 'anime', malId: id, providerId: id,
+    anilistId: id, franchiseKey, observedAt: new Date().toISOString() });
+  for (const change of [{ groupingIndependent: true }, { shikimoriIdentity: identity('1', 'different') }]) {
+    const storage = makeStorage();
+    const latest = JSON.parse(storage.getItem('mv_local_media'));
+    Object.assign(latest[0], change);
+    storage.setItem('mv_local_media', JSON.stringify(latest));
+    const before = [...storage.data];
+    const addition = child();
+    addition.entry.shikimoriIdentity = identity('2', 'selected');
+    await assert.rejects(commitLocalFranchiseAdd({ storage, appId: 'test', parentRef, child: addition, groupId: 'g', evidence, candidate }),
+      /candidate changed|franchise identity changed/);
+    assert.deepEqual([...storage.data], before);
+  }
 });
 
 test('candidate deletion or a stale provider identity fails before writing', async () => {
@@ -242,16 +340,16 @@ test('parent deletion before the commit is revalidated and does not create a chi
   assert.equal(storage.getItem(FRANCHISE_JOURNAL_KEY), null);
 });
 
-test('failed local write rolls earlier store writes back and clears the journal', async () => {
+test('a failed custom list Add leaves both records and the journal unchanged', async () => {
   const storage = makeStorage();
   const originalCustom = storage.getItem('mv_user_custom_lists');
   const customRef = createEntryRef('custom', 'custom-a', 'parent');
   const customCandidate = { ref: customRef, matchedRefs: [customRef], evidence: [{ matchedRef: customRef, identity: { provider: 'anilist', providerId: '1' } }] };
   storage.setItem('mv_user_custom_lists', JSON.stringify([{ id: 'custom-a', title: 'Manga', category: 'Manga', items: [{ id: 'parent', title: 'Manga 1', providerIds: { anilist: '1' } }] }]));
   const before = storage.getItem('mv_user_custom_lists');
-  storage.failKey = 'mv_local_media';
+  storage.failKey = 'mv_user_custom_lists';
   storage.failOnce = true;
-  await assert.rejects(commitLocalFranchiseAdd({ storage, appId: 'abiss-test', parentRef: customRef, child: child(), groupId: 'g', evidence, candidate: customCandidate }), /blocked mv_local_media/);
+  await assert.rejects(commitLocalFranchiseAdd({ storage, appId: 'abiss-test', parentRef: customRef, child: child('custom', 'custom-a'), groupId: 'g', evidence, candidate: customCandidate }), /blocked mv_user_custom_lists/);
   assert.equal(storage.getItem('mv_user_custom_lists'), before);
   assert.equal(storage.getItem(FRANCHISE_JOURNAL_KEY), null);
   assert.notEqual(storage.getItem('mv_user_custom_lists'), originalCustom);

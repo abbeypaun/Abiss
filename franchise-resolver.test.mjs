@@ -63,6 +63,38 @@ test('direct relationship resolution stops after one provider request and can co
   assert.equal(matches.candidates[0].evidence[0].relationshipPath.length, 1);
 });
 
+test('a direct lookup validates the returned relationships without spending traversal budget', async () => {
+  const root = node(31), sequel = node(32);
+  const graph = await resolveRelationshipGraph(root, async () => ({ node: root, edges: [edge(root, sequel)] }),
+    { directOnly: true, maxNodes: 1, maxRequests: 1 });
+  assert.equal(graph.complete, true);
+  assert.equal(graph.limits.requests, 1);
+  assert.equal(matchRelationshipCandidates(graph, library([{ id: 'sequel', providerIds: { anilist: '32' } }])).status, 'candidate');
+});
+
+test('targeted search distinguishes reciprocal edges at the depth limit from unexplored nodes', async () => {
+  const root = node(41), last = node(42), unrelated = node(43);
+  const reciprocal = edge(last, root, 'PREQUEL', 'automatic', 'target-precedes-source');
+  const search = extra => resolveRelationshipGraph(root, async (_type, id) => id === '41'
+    ? { node: root, edges: [edge(root, last)] } : { node: last, edges: [reciprocal, ...extra] },
+  { pathOnly: true, pathTargets: [unrelated], maxDepth: 1 });
+  const items = library([{ id: 'unrelated', providerIds: { anilist: '43' } }]);
+  assert.equal(matchRelationshipCandidates(await search([]), items).status, 'none');
+  const limited = await search([edge(last, node(44))]);
+  assert.ok(limited.issues.some(issue => issue.code === 'depth-limit'));
+  assert.equal(matchRelationshipCandidates(limited, items).status, 'incomplete');
+});
+
+test('an automatic edge replaces a confirmation-only path to the same entry', async () => {
+  const root = node(51), target = node(52);
+  const graph = await resolveRelationshipGraph(root, async () => ({
+    node: root, edges: [edge(root, target, 'ALTERNATIVE', 'confirmation'), edge(root, target)]
+  }), { directOnly: true });
+  const result = matchRelationshipCandidates(graph, library([{ id: 'kin', providerIds: { anilist: '52' } }]));
+  assert.equal(result.status, 'candidate');
+  assert.equal(result.candidates[0].evidence[0].relationshipPath[0].policy, 'automatic');
+});
+
 test('targeted continuation paths match a saved parent through absent intermediates without fetching the parent', async () => {
   const selected = node(104), middleTwo = node(103), middleOne = node(102), saved = node(101), sideStory = node(105);
   const byId = new Map([
@@ -172,12 +204,14 @@ test('AniList adapter policy evidence keeps edge direction and cross-media ident
   assert.equal(prequel.direction, 'target-precedes-source');
   assert.equal(sequel.policy, 'automatic');
   assert.equal(adaptation.direction, 'target-adapts-source');
-  assert.equal(adaptation.policy, 'automatic');
+  assert.equal(adaptation.policy, 'confirmation');
   assert.deepEqual(adaptation.targetNode.mediaType, { id: 'light-novel', label: 'Light Novel' });
   assert.equal(sourceEdge.direction, 'target-is-source-of-source');
-  assert.equal(sourceEdge.policy, 'automatic');
+  assert.equal(sourceEdge.policy, 'confirmation');
   assert.equal(normalizeRelationshipEdge(source, { relationType: 'SAME_UNIVERSE', node: { id: 35, type: 'ANIME' } }).policy, 'excluded');
-  assert.equal(normalizeRelationshipEdge(source, { relationType: 'SIDE_STORY', node: { id: 36, type: 'ANIME' } }).policy, 'confirmation');
+  for (const type of ['PARENT', 'SIDE_STORY', 'SUMMARY', 'COMPILATION']) {
+    assert.equal(normalizeRelationshipEdge(source, { relationType: type, node: { id: 36, type: 'ANIME' } }).policy, 'automatic');
+  }
   assert.equal(normalizeRelationshipEdge(source, { relationType: 'PARENT', node: { id: 37, type: 'ANIME' } }).direction, 'target-is-parent-of-source');
 });
 
@@ -199,7 +233,7 @@ test('multiple related entries that resolve to the same parent produce one candi
   assert.equal(matches.candidates[0].matchedRefs.length, 2);
 });
 
-test('matches exact provider identities across library, custom lists and wishlists without moving entries', () => {
+test('a cross-medium edge cannot attach an anime to a saved manga or novel even if marked automatic', () => {
   const root = node(44), manga = node(45, 'MANGA', { format: 'MANGA', mediaType: { id: 'manga', label: 'Manga' } });
   const novel = node(52, 'MANGA', { format: 'NOVEL', mediaType: { id: 'light-novel', label: 'Light Novel' } });
   const graph = { root, complete: true, nodes: [root, manga, novel], edges: [edge(root, manga, 'ADAPTATION'), edge(root, novel, 'ADAPTATION')], paths: {} };
@@ -211,9 +245,7 @@ test('matches exact provider identities across library, custom lists and wishlis
   ];
   const before = JSON.stringify(containers);
   const matches = matchRelationshipCandidates(graph, containers);
-  assert.equal(matches.status, 'candidate');
-  assert.equal(matches.candidates[0].ref.itemId, 'series');
-  assert.equal(matches.candidates[0].matchedRefs.length, 2);
+  assert.equal(matches.status, 'none');
   assert.equal(JSON.stringify(containers), before, 'candidate matching does not move or mutate stored entries');
 });
 
@@ -223,6 +255,14 @@ test('missing provider IDs and title-only similarity never create a candidate', 
   const result = matchRelationshipCandidates(graph, library([{ id: 'same-title', title: 'Season 2' }]));
   assert.equal(result.status, 'none');
   assert.equal(result.candidates.length, 0);
+});
+
+test('a MAL match with a contradictory saved AniList ID cannot authorize a relationship', () => {
+  const root = node(10), related = node(11, 'ANIME', { malId: '81' });
+  const graph = { root, nodes: [root, related], edges: [edge(root, related)], complete: true };
+  const result = matchRelationshipCandidates(graph, library([{ id: 'legacy', providerType: 'ANIME', providerIds: { anilist: '12', mal: '81' } }]));
+  assert.equal(result.candidates.length, 0);
+  assert.ok(result.issues.some(issue => issue.code === 'relationship-conflict'));
 });
 
 test('duplicate relation edges are deduplicated and traversal concurrency is bounded', async () => {

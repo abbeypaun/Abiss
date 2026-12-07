@@ -281,6 +281,25 @@ test('local storage is restored after every cloud write succeeds', async () => {
     assert.equal(storage.getItem('mv_user_categories'), '[]');
 });
 
+test('local backup round-trips Item Status and continuation proof without restamping', () => {
+    const observedAt = '2026-12-01T00:00:00.000Z';
+    const identity = { provider: 'anilist', providerType: 'ANIME', providerId: '51' };
+    const continuationProof = { schemaVersion: 1, provider: 'anilist', anchor: identity,
+        active: { ...identity, observedAt, releaseStatus: 'RELEASING', provenance: 'anilist-media' }, steps: [], observedAt };
+    const media = [{ id: 'm1', title: 'Saved', provider: 'AniList', externalId: '51', providerType: 'ANIME',
+        releaseStatus: 'RELEASING', releaseObservedAt: observedAt, current: 1, total: null, rating: 7,
+        shikimoriIdentity: { provider: 'shikimori', mediaType: 'anime', malId: '12', providerId: '12', franchiseKey: 'fixture', observedAt },
+        franchise: { role: 'parent', groupId: 'g1', continuationProof,
+            inventoryEvidence: { provider: 'shikimori', scope: 'anime-franchise', franchiseKey: 'fixture', status: 'Over', observedAt },
+            statusRefresh: { outcome: 'unavailable', checkedAt: observedAt },
+            terminalReleaseEvidence: { schemaVersion: 1, observedAt, resolutionScope: 'continuation' } } }];
+    const state = localState({ mv_local_media: JSON.stringify(media) });
+    const data = backup({ state });
+    const storage = new MemoryStorage();
+    restoreAppStorage(data, storage, { appId: 'abiss-test' });
+    assert.deepEqual(JSON.parse(storage.getItem('mv_local_media')), media);
+});
+
 test('local restore leaves unrelated browser keys untouched', () => {
     const storage = new MemoryStorage();
     storage.setItem('mv_local_media', '[]');
@@ -334,7 +353,7 @@ test('recovery backup export and restore are blocked while a franchise journal i
     const invalid = backup();
     invalid.localState[journalKey] = '{"version":1}';
     invalid.manifest.storageKeys.push(journalKey);
-    assert.throws(() => validateRecoveryBackup(invalid, { appId: 'abiss-test' }), /pending franchise operation/);
+    assert.throws(() => validateRecoveryBackup(invalid, { appId: 'abiss-test' }), /pending series operation/);
 
     const storage = new MemoryStorage();
     storage.setItem('mv_local_media', '[{"id":"keep","title":"Keep"}]');

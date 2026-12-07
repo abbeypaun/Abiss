@@ -17,7 +17,7 @@ async function search(query) {
       originalTitle: '',
       description: (v.description || '').replace(/<[^>]+>/g, '').trim(),
       total: v.pageCount || 0,
-      epLength: 2,
+      epLength: null,
       seriesStatus: 'finished',
       image: (v.imageLinks?.extraLarge || v.imageLinks?.large || v.imageLinks?.medium || v.imageLinks?.thumbnail || v.imageLinks?.smallThumbnail || '').replace('http://', 'https://'),
       tags: (v.categories || []).slice(0, 4),

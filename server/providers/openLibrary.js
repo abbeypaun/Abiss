@@ -11,7 +11,7 @@ async function search(query) {
     originalTitle: '',
     description: '',
     total: book.number_of_pages_median || 0,
-    epLength: 2,
+    epLength: null,
     seriesStatus: 'finished',
     image: book.cover_i ? `https://covers.openlibrary.org/b/id/${book.cover_i}-L.jpg` : '',
     tags: (book.subject || []).slice(0, 4),
